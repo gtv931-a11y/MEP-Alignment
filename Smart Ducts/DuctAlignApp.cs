@@ -7,8 +7,9 @@
 //  Needs its own .addin <AddIn Type="Application"> entry pointing to DuctAlignSuite.DuctAlignApp,
 //  or, if you prefer a single entry, call the body of OnStartup from your existing application class.
 //
-//  Icons (optional, next to the DLL): DuctAlign.png, DuctAlignDucts.png, DuctAlignToConnector.png,
-//  DuctStretchToConnector.png, DuctConnectorToDuct.png. Missing files fall back to the existing icons.
+//  Icons (optional, next to the DLL): DuctAlign.png (pulldown), DuctsAlign.png (Align Ducts),
+//  ConnectorToduct.png (Align Duct To Connector), StretchDucts.png (Stretch Duct to Connector),
+//  Ducttoconnector.png (Align Connector Element to Duct). Missing files fall back to the existing icons.
 // =====================================================================================
 
 using System;
@@ -44,7 +45,7 @@ namespace DuctAlignSuite
                     asmPath,
                     "DuctAligner.DuctAlignDuctsCommand");
                 btnDucts.ToolTip = "Aligns rigid ducts relative to a reference rigid duct.";
-                SetIcon(btnDucts, dir, "DuctAlignDucts.png", "PipeAligner.png");
+                SetIcon(btnDucts, dir, "DuctsAlign.png", "PipeAligner.png");
                 pd.AddPushButton(btnDucts);
 
                 var btnConn = new PushButtonData(
@@ -53,7 +54,7 @@ namespace DuctAlignSuite
                     asmPath,
                     "DuctAligner.DuctAlignToConnectorCommand");
                 btnConn.ToolTip = "Aligns a rigid duct to an HVAC connector of a family (profile shape must match).";
-                SetIcon(btnConn, dir, "DuctAlignToConnector.png", "AlignToConnector.png");
+                SetIcon(btnConn, dir, "ConnectorToduct.png", "AlignToConnector.png");
                 pd.AddPushButton(btnConn);
 
                 var btnStretch = new PushButtonData(
@@ -62,7 +63,7 @@ namespace DuctAlignSuite
                     asmPath,
                     "DuctAligner.DuctStretchToConnectorCommand");
                 btnStretch.ToolTip = "Stretches the nearest end of a rigid duct to an HVAC connector and connects it if coaxial.";
-                SetIcon(btnStretch, dir, "DuctStretchToConnector.png", "StretchToConnector.png");
+                SetIcon(btnStretch, dir, "StretchDucts.png", "StretchToConnector.png");
                 pd.AddPushButton(btnStretch);
 
                 var btnC2D = new PushButtonData(
@@ -71,7 +72,7 @@ namespace DuctAlignSuite
                     asmPath,
                     "DuctAligner.DuctConnectorToDuctCommand");
                 btnC2D.ToolTip = "Moves a family so one of its HVAC connectors lands on the axis of a rigid duct.";
-                SetIcon(btnC2D, dir, "DuctConnectorToDuct.png", "AlignConnetorToConduit.png");
+                SetIcon(btnC2D, dir, "Ducttoconnector.png", "AlignConnetorToConduit.png");
                 pd.AddPushButton(btnC2D);
 
                 return Result.Succeeded;

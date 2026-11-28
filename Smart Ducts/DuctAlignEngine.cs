@@ -1,40 +1,33 @@
 // =====================================================================================
-//  DuctAlignEngine.cs   (namespace DuctAligner)
+//  DuctAlignEngine.cs   -  "Align Ducts"   (namespace DuctAligner)
 //
-//  Engine + conflict window + external-event bridge shared by:
-//    (a) Align Duct to Duct          (DuctAlignDuctsCommand)       -> pivot = a duct
-//    (b) Align Duct to Connector     (DuctAlignToConnectorCommand) -> pivot = a family connector
+//  Exact port of AlignPipes.cs (v4) for RIGID DUCTS ONLY. Same flow, same engine, same windows:
+//   - Pivot: ONE rigid Duct. Targets: any number of rigid Ducts (FlexDuct is never selectable).
+//   - Automatic axis from the pivot -> segments vector. With ONE segment a floating palette appears
+//     next to the moved duct; Enter / Space accepts it. With several segments everything is automatic.
+//   - 3-level evaluation: chain (neighbour runs) -> domino effect on boundary families -> collision.
+//   - Movement strategies (each failed attempt is rolled back): move the duct, move duct + fittings,
+//     reassign the location curve.
+//   - Only DuctFitting travels with the duct. Anything else connected (air terminals, accessories,
+//     equipment, flex ducts...) is a boundary family, exactly like non-pipe families in AlignPipes.
 //
-//  Port of the AlignPipes / AlignToConnector engine adapted to rigid ducts.
-//  ALIGNMENT STRATEGY (identical to AlignPipes):
-//   - Only the target duct + its fittings (+ air terminals) are candidates to move.
-//   - Adjacent rigid ducts are NEVER dragged along: their far end stays fixed and the near end follows
-//     through Revit's own connection logic. A change of angle is NOT an error; only a collapsed or
-//     inverted adjacent run is reported.
-//   - Three movement strategies are tried in order (each failed attempt is rolled back completely):
-//       0 = move only the duct (fittings adjust by themselves)
-//       1 = move the duct and all its fittings / terminals together
-//       2 = reassign the duct's location curve
-//   - Every target is aligned independently to the SAME pivot, so after the command all targets
-//     lie on the pivot's line (the axis is chosen once from the mean pivot -> targets vector).
-//  Adapted to rigid ducts:
-//   - Only rigid Duct (never FlexDuct) is selected / propagated. FlexDuct is a boundary.
-//   - DuctFitting        -> moves with the chain (elbows, tees, unions, transitions).
-//   - AirTerminal        -> moves with the chain (connected or hosted on the moving duct).
-//   - DuctAccessory      -> BOUNDARY (needs an explicit user choice).
-//   - Profile SHAPE compatibility is validated (Round / Rectangular / Oval); sizes may differ.
-//   - Collision sweep uses the real profile (diameter, or width x height with orientation).
+//  Command class: DuctAligner.DuctAlignDuctsCommand  (the one DuctAlignApp.cs registers).
+//  References in the .csproj: RevitAPI, RevitAPIUI, PresentationCore, PresentationFramework,
+//  WindowsBase, System.Xaml.   C# 7.3 compatible.
 // =====================================================================================
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.DirectContext3D;
+using Autodesk.Revit.DB.ExternalService;
 using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.UI;
 using Autodesk.Revit.UI.Selection;
@@ -42,85 +35,171 @@ using Autodesk.Revit.UI.Selection;
 namespace DuctAligner
 {
     // ------------------------------------------------------------------------------
-    //  Data models
+    //  Configuration
     // ------------------------------------------------------------------------------
-    internal enum DuctAxis { EqualizeY, EqualizeX, Auto }
-
-    internal enum DuctFrontierPolicy { Disconnect, MoveWith }
-
-    internal enum DuctConflictKind
+    internal static class Cfg
     {
-        Frontier,          // chain touches a boundary (accessory, flex duct, equipment, terminal-less device...)
-        NoSlack,
-        Skew,              // legacy: no longer reported (kept so other files still compile)
-        Collision,
-        RevitRejected,
-        InvalidGeometry,
-        ProfileMismatch    // Round vs Rectangular vs Oval
+        public const string AppTitle = "Align Ducts";
+
+        public const double MmToFt = 1.0 / 304.8;
+
+        /// <summary>Minimum geometric length an adjacent run must keep (below this it is a real collapse).</summary>
+        public const double MinNeighbourLengthMm = 1.0;
+
+        public const double AlignTolFt = 0.1 * MmToFt;       // below this: "already aligned"
+        public const double SweepEndShrinkMm = 5.0;          // shrinks the sweep solid at both ends
+
+        public const double FocusMarginMinMm = 500.0;        // automatic focus margin limits
+        public const double FocusMarginMaxMm = 5000.0;
+        public const double FocusMarginFactor = 0.4;
+
+        public const double GuideMinHalfLengthM = 500.0;
+        public const double GuideExtraMarginM = 100.0;
+
+        /// <summary>
+        /// UIView.GetWindowRectangle() is interpreted as client coordinates of the Revit main window.
+        /// Set to true if, on your build, it already returns screen coordinates.
+        /// </summary>
+        public const bool ViewRectIsScreenSpace = false;
+
+        /// <summary>Categories tested for sweep collision.</summary>
+        public static readonly BuiltInCategory[] CollisionCategories =
+        {
+            BuiltInCategory.OST_MechanicalEquipment,
+            BuiltInCategory.OST_ElectricalEquipment,
+            BuiltInCategory.OST_ElectricalFixtures,
+            BuiltInCategory.OST_PlumbingFixtures,
+            BuiltInCategory.OST_PipeCurves,
+            BuiltInCategory.OST_PipeAccessory,
+            BuiltInCategory.OST_Conduit,
+            BuiltInCategory.OST_DuctCurves,
+            BuiltInCategory.OST_DuctFitting,
+            BuiltInCategory.OST_DuctAccessory,
+            BuiltInCategory.OST_CableTray,
+            BuiltInCategory.OST_CableTrayFitting,
+            BuiltInCategory.OST_StructuralFraming,
+            BuiltInCategory.OST_StructuralColumns,
+            BuiltInCategory.OST_GenericModel
+        };
+
+        /// <summary>Accessories that MOVE with the segment (elbows, tees, unions).</summary>
+        public static readonly BuiltInCategory[] FittingCategories =
+        {
+            BuiltInCategory.OST_DuctFitting
+        };
     }
 
-    internal enum DuctAlignRequest { Retry, DisconnectAndAlign, MoveWithFamily, Cleanup }
-
-    internal sealed class DuctConflictInfo
+    // ------------------------------------------------------------------------------
+    //  Native helpers
+    // ------------------------------------------------------------------------------
+    internal static class NativeWin
     {
-        public DuctConflictKind Kind;
+        public static IntPtr MainHwnd = IntPtr.Zero;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; }
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT pt);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        /// <summary>Pixels per device-independent unit (1.0 = 96 dpi).</summary>
+        public static double Scale()
+        {
+            try
+            {
+                if (MainHwnd != IntPtr.Zero)
+                {
+                    uint d = GetDpiForWindow(MainHwnd);
+                    if (d >= 48) return d / 96.0;
+                }
+            }
+            catch { }
+            return 1.0;
+        }
+
+        public static IntPtr Hwnd()
+        {
+            if (MainHwnd != IntPtr.Zero) return MainHwnd;
+            try { return Process.GetCurrentProcess().MainWindowHandle; }
+            catch { return IntPtr.Zero; }
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  Data models
+    // ------------------------------------------------------------------------------
+
+    /// <summary>EqualizeY = guide 0° (equalizes Y, keeps X and Z). EqualizeX = guide 90° (equalizes X, keeps Y and Z).</summary>
+    internal enum AlignAxis { EqualizeY, EqualizeX }
+
+    internal enum FrontierPolicy { Disconnect, MoveWith }
+
+    internal enum ConflictKind
+    {
+        Frontier,          // the chain touches a boundary family (box, equipment, device...)
+        NoSlack,           // an adjacent run would collapse (zero / inverted length)
+        Collision,         // the sweep hits another element
+        RevitRejected,     // Revit rejected the change
+        InvalidGeometry    // geometry cannot be evaluated
+    }
+
+    internal enum AlignRequest { Retry, DisconnectAndAlign, MoveWithFamily, Cleanup }
+
+    internal sealed class ConflictInfo
+    {
+        public ConflictKind Kind;
         public XYZ Point;
         public ElementId CurveId;
         public ElementId ConflictElementId = ElementId.InvalidElementId;
         public HashSet<ElementId> ChainIds = new HashSet<ElementId>();
         public string Message;
-        public int RiskCount;
+        public int RiskCount;        // domino effect: branches that would compromise another fixed element
         public string RiskText = "";
     }
 
-    internal sealed class DuctDominoRisk
+    internal sealed class DominoRisk
     {
-        public Connector OnFamily;
-        public Connector FirstOther;
+        public Connector OnFamily;     // boundary family connector leaving towards the compromised branch
+        public Connector FirstOther;   // immediate connector on the other side (for DisconnectFrom)
         public Element Blocker;
         public XYZ Point;
         public string Reason;
     }
 
-    internal sealed class DuctFrontierInfo
+    internal sealed class FrontierInfo
     {
         public Element Family;
-        public Connector ChainSide;
-        public Connector FamilySide;
+        public Connector ChainSide;    // connector on the chain side (duct or fitting)
+        public Connector FamilySide;   // family connector
+        /// <summary>Every chain/family connector pair (a family can touch the chain through several connectors).</summary>
         public List<Connector[]> Pairs = new List<Connector[]>();
-        public List<DuctDominoRisk> Risks = new List<DuctDominoRisk>();
+        public List<DominoRisk> Risks = new List<DominoRisk>();
     }
 
-    /// <summary>Legacy (unused): neighbouring ducts are no longer stretched manually. Kept so other files still compile.</summary>
-    internal sealed class DuctChainJoint
-    {
-        public ElementId MoverId;
-        public int MoverConnId;
-        public ElementId NeighbourId;
-        public int NeighbourConnId;
-        public XYZ Origin;
-    }
-
-    internal sealed class DuctChainResult
+    internal sealed class ChainResult
     {
         public MEPCurve Curve;
         public XYZ Displacement = XYZ.Zero;
         public bool AlreadyAligned;
-        /// <summary>The duct plus every connected fitting / air terminal (they all travel together in mode 1).</summary>
-        public HashSet<ElementId> MoverIds = new HashSet<ElementId>();
-        /// <summary>Air terminals hosted on the target duct itself (they follow it in mode 0).</summary>
-        public HashSet<ElementId> HostedIds = new HashSet<ElementId>();
-        /// <summary>Legacy (unused).</summary>
-        public List<DuctChainJoint> Joints = new List<DuctChainJoint>();
         public HashSet<ElementId> ChainIds = new HashSet<ElementId>();
         public HashSet<ElementId> FrontierIds = new HashSet<ElementId>();
-        public List<DuctFrontierInfo> Frontiers = new List<DuctFrontierInfo>();
-        public List<KeyValuePair<Connector, Connector>> PivotLinks = new List<KeyValuePair<Connector, Connector>>();
-        public DuctConflictInfo Conflict;
+        /// <summary>The segment plus every connected duct fitting (they all travel together).</summary>
+        public HashSet<ElementId> MoverIds = new HashSet<ElementId>();
+        public List<FrontierInfo> Frontiers = new List<FrontierInfo>();
+        public ConflictInfo Conflict;
 
-        public DuctConflictInfo Fail(DuctConflictKind kind, XYZ point, ElementId element, string msg)
+        public ConflictInfo Fail(ConflictKind kind, XYZ point, ElementId element, string msg)
         {
-            Conflict = new DuctConflictInfo
+            Conflict = new ConflictInfo
             {
                 Kind = kind,
                 Point = point,
@@ -133,22 +212,23 @@ namespace DuctAligner
         }
     }
 
-    internal sealed class DuctSession
+    internal sealed class AlignSession
     {
         public Document Document;
         public ElementId PivotId;
-        public int PivotConnectorId = -1;          // >= 0: pivot is a family connector; -1: pivot is a duct
-        public XYZ PivotPointOverride;
-        public DuctAxis Axis;
+        public AlignAxis Axis;
         public List<ElementId> TargetIds = new List<ElementId>();
         public int NextIndex;
-        public bool ForceRigid;                    // legacy (unused): neighbouring ducts are never dragged any more
-        public string Note;
 
-        public Dictionary<ElementId, DuctFrontierPolicy> Policies = new Dictionary<ElementId, DuctFrontierPolicy>();
+        /// <summary>User decision for each boundary family.</summary>
+        public Dictionary<ElementId, FrontierPolicy> Policies = new Dictionary<ElementId, FrontierPolicy>();
+
+        /// <summary>"Disconnect and Align" on a non-boundary conflict: every connected family is detached from the chain.</summary>
         public bool DisconnectAll;
-        public DuctConflictInfo Conflict;
 
+        public ConflictInfo Conflict;
+
+        // Previous state saved so it can be restored
         public ElementId ViewId = ElementId.InvalidElementId;
         public Dictionary<ElementId, OverrideGraphicSettings> SavedOverrides =
             new Dictionary<ElementId, OverrideGraphicSettings>();
@@ -156,16 +236,960 @@ namespace DuctAligner
         public bool PrevSectionActive;
         public BoundingBoxXYZ PrevSectionBox;
         public bool VisualsActive;
+
+        // Elements that moved / adjusted in the last successful alignment (kept un-halftoned in the palette phase)
+        public HashSet<ElementId> MovedIds = new HashSet<ElementId>();
+
+        // Axis switching (single segment only)
+        public AlignAxis UsedAxis;            // axis actually used in the last alignment
+        public XYZ OrigP0, OrigP1;            // original segment position
+        public XYZ AlignedP0, AlignedP1;      // position after aligning
+        public bool FamilyMoved;              // a boundary family moved: cannot be undone
     }
 
     // ------------------------------------------------------------------------------
-    //  Engine
+    //  1) Command
     // ------------------------------------------------------------------------------
-    internal static class DuctEngine
+    [Transaction(TransactionMode.Manual)]
+    public class DuctAlignDuctsCommand : IExternalCommand
     {
+        internal static AlignWindow ActiveWindow;
+
+        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
+        {
+            UIDocument uidoc = commandData.Application.ActiveUIDocument;
+            Document doc = uidoc.Document;
+
+            try { NativeWin.MainHwnd = commandData.Application.MainWindowHandle; }
+            catch { }
+
+            if (ActiveWindow != null)
+            {
+                try { ActiveWindow.Activate(); return Result.Cancelled; }
+                catch { ActiveWindow = null; }
+            }
+
+            AxisTogglePalette.CloseAndRestore(uidoc);
+
+            var session = new AlignSession { Document = doc };
+
+            bool userCancelled = false;
+            using (var selTg = new TransactionGroup(doc, "DuctAligner temporary selection"))
+            {
+                selTg.Start();
+                try
+                {
+                    // ---- Pivot (1 click) ----
+                    Reference pr = uidoc.Selection.PickObject(ObjectType.Element,
+                        new RigidDuctSelectionFilter(ElementId.InvalidElementId),
+                        "Select the PIVOT (rigid duct)");
+                    session.PivotId = pr.ElementId;
+
+                    // Everything visible goes to Halftone, except the pivot (and later the picked segments)
+                    View activeView = doc.ActiveView;
+                    Color pivotColor = new Color(34, 184, 219);
+                    Color targetColor = new Color(0, 190, 90);
+
+                    using (var t = new Transaction(doc, "Halftone selection"))
+                    {
+                        t.Start();
+                        ICollection<ElementId> allIds = new FilteredElementCollector(doc, activeView.Id)
+                            .WhereElementIsNotElementType()
+                            .ToElementIds();
+                        foreach (ElementId id in allIds)
+                        {
+                            if (!id.Equals(session.PivotId))
+                                AlignEngine.TrySetHalftone(activeView, id, true);
+                        }
+                        AlignEngine.TrySetTint(activeView, session.PivotId, pivotColor);
+                        t.Commit();
+                    }
+
+                    // ---- Targets (1..N): Enter or Space confirms; Esc cancels everything ----
+                    var filter = new RigidDuctSelectionFilter(session.PivotId);
+                    using (var keyHook = new KeyConfirmHook())
+                    {
+                        while (true)
+                        {
+                            try
+                            {
+                                Reference r = uidoc.Selection.PickObject(ObjectType.Element, filter,
+                                    "Click to add/remove ducts (" + session.TargetIds.Count +
+                                    " selected). Enter/Space = continue | Esc = cancel");
+
+                                bool added;
+                                if (session.TargetIds.Contains(r.ElementId))
+                                {
+                                    session.TargetIds.Remove(r.ElementId);
+                                    added = false;
+                                }
+                                else
+                                {
+                                    session.TargetIds.Add(r.ElementId);
+                                    added = true;
+                                }
+
+                                using (var t = new Transaction(doc, "Mark segment"))
+                                {
+                                    t.Start();
+                                    if (added) AlignEngine.TrySetTint(activeView, r.ElementId, targetColor);
+                                    else AlignEngine.TrySetHalftone(activeView, r.ElementId, true);
+                                    t.Commit();
+                                }
+                            }
+                            catch (Autodesk.Revit.Exceptions.OperationCanceledException)
+                            {
+                                if (keyHook.Confirmed)
+                                    break;
+                                userCancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch (Autodesk.Revit.Exceptions.OperationCanceledException)
+                {
+                    userCancelled = true;
+                }
+                finally
+                {
+                    // Always restores the original graphics (confirm, cancel or error)
+                    if (selTg.GetStatus() == TransactionStatus.Started)
+                        selTg.RollBack();
+                }
+            }
+
+            if (userCancelled)
+                return Result.Cancelled;
+
+            if (session.TargetIds.Count == 0)
+            {
+                TaskDialog.Show(Cfg.AppTitle, "No duct was selected for alignment.");
+                return Result.Cancelled;
+            }
+
+            // ---- Automatic axis ----
+            if (!ChooseAxisAuto(doc, session)) return Result.Cancelled;
+
+            // Original position (to switch axis when there is a single segment)
+            if (session.TargetIds.Count == 1)
+            {
+                LocationCurve olc = doc.GetElement(session.TargetIds[0]).Location as LocationCurve;
+                Line ol = olc != null ? olc.Curve as Line : null;
+                if (ol != null)
+                {
+                    session.OrigP0 = ol.GetEndPoint(0);
+                    session.OrigP1 = ol.GetEndPoint(1);
+                }
+            }
+
+            // ---- First evaluation ----
+            bool done;
+            try
+            {
+                done = AlignEngine.ProcessPending(session, uidoc);
+            }
+            catch (Exception ex)
+            {
+                message = ex.Message;
+                AlignEngine.ClearVisuals(session, uidoc);
+                return Result.Failed;
+            }
+
+            if (done)
+            {
+                AxisTogglePalette.ShowIfApplicable(uidoc, session);
+                return Result.Succeeded;
+            }
+
+            // ---- Modeless window ----
+            var handler = new AlignExternalHandler { Session = session };
+            ExternalEvent extEvent = ExternalEvent.Create(handler);
+
+            var win = new AlignWindow();
+            handler.Window = win;
+            win.RequestAction = req =>
+            {
+                handler.Request = req;
+                win.SetBusy(true);
+                extEvent.Raise();
+            };
+            win.Closed += (s, e) => ActiveWindow = null;
+
+            try { new WindowInteropHelper(win).Owner = NativeWin.Hwnd(); }
+            catch { }
+
+            ActiveWindow = win;
+            win.ShowConflict(session);
+            win.Show();
+
+            return Result.Succeeded;
+        }
+
+        /// <summary>
+        /// Picks the axis without asking for a click: mean of the pivot -> segments vector (absolute value).
+        /// X dominates (under 45°) -> guide 0°: equalizes Y.  Y dominates -> guide 90°: equalizes X.
+        /// </summary>
+        private static bool ChooseAxisAuto(Document doc, AlignSession session)
+        {
+            XYZ c = AlignEngine.PivotCenter(doc, session);
+            if (c == null)
+            {
+                TaskDialog.Show(Cfg.AppTitle, "The pivot geometry could not be read.");
+                return false;
+            }
+
+            double sx = 0, sy = 0;
+            foreach (ElementId id in session.TargetIds)
+            {
+                XYZ m = AlignEngine.MidPoint(doc.GetElement(id));
+                if (m == null) continue;
+                sx += Math.Abs(m.X - c.X);
+                sy += Math.Abs(m.Y - c.Y);
+            }
+
+            session.Axis = sx >= sy ? AlignAxis.EqualizeY : AlignAxis.EqualizeX;
+            session.UsedAxis = session.Axis;
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  Temporary keyboard hook: Enter or Space confirm the selection by sending Esc
+    // ------------------------------------------------------------------------------
+    internal sealed class KeyConfirmHook : IDisposable
+    {
+        private const int WH_KEYBOARD = 2;
+        private const uint WM_KEYDOWN = 0x0100;
+        private const int VK_RETURN = 0x0D;
+        private const int VK_SPACE = 0x20;
+        private const int VK_ESCAPE = 0x1B;
+
+        private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        private readonly IntPtr _hook;
+        private readonly HookProc _proc;
+        public bool Confirmed;
+
+        public KeyConfirmHook()
+        {
+            _proc = Callback;
+            _hook = SetWindowsHookEx(WH_KEYBOARD, _proc, IntPtr.Zero, GetCurrentThreadId());
+        }
+
+        private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int vk = wParam.ToInt32();
+                bool isKeyDown = (lParam.ToInt64() & 0x80000000L) == 0;
+                if (isKeyDown && (vk == VK_RETURN || vk == VK_SPACE))
+                {
+                    Confirmed = true;
+                    try
+                    {
+                        IntPtr hwnd = NativeWin.Hwnd();
+                        if (hwnd != IntPtr.Zero)
+                            PostMessage(hwnd, WM_KEYDOWN, (IntPtr)VK_ESCAPE, IntPtr.Zero);
+                    }
+                    catch { }
+                    return (IntPtr)1;
+                }
+            }
+            return CallNextHookEx(_hook, nCode, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            if (_hook != IntPtr.Zero)
+                UnhookWindowsHookEx(_hook);
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  Palette keyboard hook: Enter / Space accept the current result
+    // ------------------------------------------------------------------------------
+    internal sealed class PaletteKeyHook : IDisposable
+    {
+        private const int WH_KEYBOARD = 2;
+        private const int VK_RETURN = 0x0D;
+        private const int VK_SPACE = 0x20;
+
+        private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        private readonly IntPtr _hook;
+        private readonly HookProc _proc;
+        private readonly Action _onConfirm;
+        private bool _fired;
+
+        /// <summary>While true the keys pass through untouched (e.g. while a TaskDialog is shown).</summary>
+        public bool Suspended;
+
+        public PaletteKeyHook(Action onConfirm)
+        {
+            _onConfirm = onConfirm;
+            _proc = Callback;
+            _hook = SetWindowsHookEx(WH_KEYBOARD, _proc, IntPtr.Zero, GetCurrentThreadId());
+        }
+
+        private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !Suspended)
+            {
+                int vk = wParam.ToInt32();
+                if (vk == VK_RETURN || vk == VK_SPACE)
+                {
+                    bool isKeyDown = (lParam.ToInt64() & 0x80000000L) == 0;
+                    if (isKeyDown && !_fired)
+                    {
+                        _fired = true;
+                        try { if (_onConfirm != null) _onConfirm(); }
+                        catch { }
+                    }
+                    return (IntPtr)1;   // swallow (Revit would otherwise repeat the last command on Enter)
+                }
+            }
+            return CallNextHookEx(_hook, nCode, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            if (_hook != IntPtr.Zero)
+                UnhookWindowsHookEx(_hook);
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  Selection filter: accepts RIGID ducts only (never FlexDuct)
+    // ------------------------------------------------------------------------------
+    internal sealed class RigidDuctSelectionFilter : ISelectionFilter
+    {
+        private readonly ElementId _exclude;
+        public RigidDuctSelectionFilter(ElementId exclude) { _exclude = exclude; }
+
+        public bool AllowElement(Element e)
+        {
+            if (e.Id.Equals(_exclude)) return false;
+            return AlignEngine.IsDuct(e);
+        }
+        public bool AllowReference(Reference r, XYZ p) { return false; }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  DirectContext3D server: ghost cross (does not create model elements)
+    // ------------------------------------------------------------------------------
+    internal sealed class GuideServer : IDirectContext3DServer
+    {
+        private readonly Guid _id = Guid.NewGuid();
+        private readonly XYZ _origin;
+        private readonly double _half;
+        private MultiServerService _service;
+
+        private VertexBuffer _vb;
+        private IndexBuffer _ib;
+        private VertexFormat _vf;
+        private EffectInstance _ei;
+        private int _lineCount;
+        private bool _built;
+
+        public GuideServer(XYZ origin, double halfLengthFt)
+        {
+            _origin = origin;
+            _half = halfLengthFt;
+        }
+
+        public void Register()
+        {
+            var svc = ExternalServiceRegistry.GetService(
+                ExternalServices.BuiltInExternalServices.DirectContext3DService);
+            _service = svc as MultiServerService;
+            if (_service == null) return;
+
+            _service.AddServer(this);
+            IList<Guid> ids = _service.GetActiveServerIds();
+            ids.Add(_id);
+            _service.SetActiveServers(ids);
+        }
+
+        public void Unregister()
+        {
+            if (_service == null) return;
+            try
+            {
+                IList<Guid> ids = _service.GetActiveServerIds();
+                ids.Remove(_id);
+                _service.SetActiveServers(ids);
+                _service.RemoveServer(_id);
+            }
+            catch { }
+            _service = null;
+        }
+
+        private void Build()
+        {
+            var segs = new List<XYZ[]>();
+            var cols = new List<ColorWithTransparency>();
+            var guideColor = new ColorWithTransparency(34, 184, 219, 0);
+
+            segs.Add(new[]
+            {
+                new XYZ(_origin.X - _half, _origin.Y, _origin.Z),
+                new XYZ(_origin.X + _half, _origin.Y, _origin.Z)
+            });
+            cols.Add(guideColor);
+
+            segs.Add(new[]
+            {
+                new XYZ(_origin.X, _origin.Y - _half, _origin.Z),
+                new XYZ(_origin.X, _origin.Y + _half, _origin.Z)
+            });
+            cols.Add(guideColor);
+
+            _lineCount = segs.Count;
+            int vCount = _lineCount * 2;
+
+            int vSize = vCount * VertexPositionColored.GetSizeInFloats();
+            _vf = new VertexFormat(VertexFormatBits.PositionColored);
+            _vb = new VertexBuffer(vSize);
+            _vb.Map(vSize);
+            VertexStreamPositionColored vs = _vb.GetVertexStreamPositionColored();
+            for (int i = 0; i < _lineCount; i++)
+            {
+                vs.AddVertex(new VertexPositionColored(segs[i][0], cols[i]));
+                vs.AddVertex(new VertexPositionColored(segs[i][1], cols[i]));
+            }
+            _vb.Unmap();
+
+            int iSize = _lineCount * IndexLine.GetSizeInShortInts();
+            _ib = new IndexBuffer(iSize);
+            _ib.Map(iSize);
+            IndexStreamLine ist = _ib.GetIndexStreamLine();
+            for (int i = 0; i < _lineCount; i++)
+                ist.AddLine(new IndexLine(2 * i, 2 * i + 1));
+            _ib.Unmap();
+
+            _ei = new EffectInstance(VertexFormatBits.PositionColored);
+            _built = true;
+        }
+
+        public void RenderScene(Autodesk.Revit.DB.View dBView, DisplayStyle displayStyle)
+        {
+            try
+            {
+                if (!_built) Build();
+                DrawContext.FlushBuffer(_vb, _lineCount * 2, _ib, _lineCount * 2, _vf, _ei,
+                    PrimitiveType.LineList, 0, _lineCount);
+            }
+            catch { }
+        }
+
+        public bool CanExecute(Autodesk.Revit.DB.View dBView) { return true; }
+        public bool UseInTransparentPass(Autodesk.Revit.DB.View dBView) { return false; }
+
+        public Outline GetBoundingBox(Autodesk.Revit.DB.View dBView)
+        {
+            return new Outline(
+                new XYZ(_origin.X - _half, _origin.Y - _half, _origin.Z - 1),
+                new XYZ(_origin.X + _half, _origin.Y + _half, _origin.Z + 1));
+        }
+
+        public Guid GetServerId() { return _id; }
+        public ExternalServiceId GetServiceId() { return ExternalServices.BuiltInExternalServices.DirectContext3DService; }
+        public string GetName() { return "DuctAligner guide cross"; }
+        public string GetVendorId() { return "DuctAligner"; }
+        public string GetDescription() { return "Temporary ghost cross used to choose the alignment guide."; }
+        public string GetApplicationId() { return ""; }
+        public string GetSourceId() { return ""; }
+        public bool UsesHandles() { return false; }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  API bridge (ExternalEvent)
+    // ------------------------------------------------------------------------------
+    internal sealed class AlignExternalHandler : IExternalEventHandler
+    {
+        public AlignRequest Request;
+        public AlignSession Session;
+        public AlignWindow Window;
+
+        public void Execute(UIApplication app)
+        {
+            AlignRequest req = Request;
+            UIDocument uidoc = null;
+            try
+            {
+                uidoc = app.ActiveUIDocument;
+                if (uidoc != null && !uidoc.Document.Equals(Session.Document)) uidoc = null;
+            }
+            catch { uidoc = null; }
+
+            bool closing = false;
+            try
+            {
+                switch (req)
+                {
+                    case AlignRequest.Cleanup:
+                        closing = true;
+                        AlignEngine.ClearVisuals(Session, uidoc);
+                        break;
+
+                    case AlignRequest.Retry:
+                        closing = RunEvaluation(uidoc);
+                        break;
+
+                    case AlignRequest.DisconnectAndAlign:
+                        if (Session.Conflict != null)
+                        {
+                            if (Session.Conflict.Kind == ConflictKind.Frontier)
+                            {
+                                Session.Policies[Session.Conflict.ConflictElementId] = FrontierPolicy.Disconnect;
+                            }
+                            else
+                            {
+                                // Detach the conflicting element; if it is not a separate element
+                                // (e.g. Revit rejected the move), detach every connected family instead.
+                                if (AlignEngine.DisconnectConflictElement(Session) == 0)
+                                    Session.DisconnectAll = true;
+                            }
+                        }
+                        closing = RunEvaluation(uidoc);
+                        break;
+
+                    case AlignRequest.MoveWithFamily:
+                        if (Session.Conflict != null && Session.Conflict.Kind != ConflictKind.Frontier)
+                        {
+                            Window.ShowConflict(Session);
+                            Window.AppendNote(
+                                "'Move with Element' only applies when the chain touches a connected boundary family.");
+                            break;
+                        }
+                        if (Session.Conflict != null && Session.Conflict.Kind == ConflictKind.Frontier)
+                        {
+                            if (Session.Conflict.RiskCount > 0)
+                            {
+                                var td = new TaskDialog("Move with Element");
+                                td.MainInstruction = "Domino effect detected";
+                                td.MainContent =
+                                    "Moving the family would compromise " + Session.Conflict.RiskCount +
+                                    " branch(es) connected to other fixed elements:\n" +
+                                    Session.Conflict.RiskText +
+                                    "\n\nThose branches will be DISCONNECTED before moving. Continue?";
+                                td.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
+                                if (td.Show() != TaskDialogResult.Yes) break;
+                            }
+                            Session.Policies[Session.Conflict.ConflictElementId] = FrontierPolicy.MoveWith;
+                        }
+                        closing = RunEvaluation(uidoc);
+                        break;
+                }
+
+                if (closing && req != AlignRequest.Cleanup)
+                    AxisTogglePalette.ShowIfApplicable(uidoc, Session);
+            }
+            catch (Exception ex)
+            {
+                if (req == AlignRequest.Cleanup) closing = true;
+                else Window.SetStatus("Error", ex.Message);
+            }
+            finally
+            {
+                if (closing) Window.ForceClose();
+                else Window.SetBusy(false);
+            }
+        }
+
+        /// <summary>Clears the highlight, re-evaluates and returns true if everything got aligned (closes the window).</summary>
+        private bool RunEvaluation(UIDocument uidoc)
+        {
+            AlignEngine.ClearVisuals(Session, uidoc);
+            bool done = AlignEngine.ProcessPending(Session, uidoc);
+            if (done)
+                return true;
+            Window.ShowConflict(Session);
+            return false;
+        }
+
+        public string GetName() { return "DuctAligner.ExternalHandler"; }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  Conflict window (dark slate, code-only WPF, text-only buttons, always enabled)
+    // ------------------------------------------------------------------------------
+    internal sealed class AlignWindow : Window
+    {
+        private readonly TextBlock _title = new TextBlock();
+        private readonly TextBlock _detail = new TextBlock();
+        private readonly Button _retry = new Button();
+        private readonly Button _disc = new Button();
+        private readonly Button _move = new Button();
+        private readonly Button _close = new Button();
+        private bool _forceClose;
+        private bool _cleanupRequested;
+        private bool _busy;
+
+        public Action<AlignRequest> RequestAction;
+
+        private const string DarkButtonStyleXaml =
+            "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+            "      xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'>" +
+            "  <Setter Property='Background' Value='#4A5668'/>" +
+            "  <Setter Property='Foreground' Value='#F2F5F9'/>" +
+            "  <Setter Property='BorderBrush' Value='#5F6C80'/>" +
+            "  <Setter Property='BorderThickness' Value='1'/>" +
+            "  <Setter Property='Padding' Value='8,5,8,5'/>" +
+            "  <Setter Property='Cursor' Value='Hand'/>" +
+            "  <Setter Property='Template'>" +
+            "    <Setter.Value>" +
+            "      <ControlTemplate TargetType='Button'>" +
+            "        <Border x:Name='bd' Background='{TemplateBinding Background}' " +
+            "                BorderBrush='{TemplateBinding BorderBrush}' " +
+            "                BorderThickness='{TemplateBinding BorderThickness}' " +
+            "                CornerRadius='3' Padding='{TemplateBinding Padding}'>" +
+            "          <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>" +
+            "        </Border>" +
+            "        <ControlTemplate.Triggers>" +
+            "          <Trigger Property='IsMouseOver' Value='True'>" +
+            "            <Setter TargetName='bd' Property='Background' Value='#5B6B81'/>" +
+            "          </Trigger>" +
+            "          <Trigger Property='IsPressed' Value='True'>" +
+            "            <Setter TargetName='bd' Property='Background' Value='#2F3846'/>" +
+            "          </Trigger>" +
+            "        </ControlTemplate.Triggers>" +
+            "      </ControlTemplate>" +
+            "    </Setter.Value>" +
+            "  </Setter>" +
+            "</Style>";
+
+        public AlignWindow()
+        {
+            Title = Cfg.AppTitle;
+            Width = 460;
+            MaxHeight = 700;
+            SizeToContent = SizeToContent.Height;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStyle = WindowStyle.None;
+            ShowInTaskbar = false;
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(59, 68, 83));
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = 80;
+            Top = 120;
+
+            System.Windows.Style st =
+                (System.Windows.Style)System.Windows.Markup.XamlReader.Parse(DarkButtonStyleXaml);
+            Resources.Add(typeof(Button), st);
+
+            var light = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(242, 245, 249));
+            var soft = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(205, 213, 224));
+
+            // ---- Header (darker, draggable) ----
+            var headerTitle = new TextBlock
+            {
+                Text = Cfg.AppTitle,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = soft,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var headerClose = new Button
+            {
+                Content = "×",
+                Width = 24,
+                Height = 20,
+                Padding = new Thickness(0),
+                FontSize = 14,
+                ToolTip = "Close",
+                Background = System.Windows.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0)
+            };
+            headerClose.Click += (s, e) => Close();
+
+            var headerRow = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(headerClose, Dock.Right);
+            headerRow.Children.Add(headerClose);
+            headerRow.Children.Add(headerTitle);
+
+            var header = new Border
+            {
+                Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(48, 56, 69)),
+                Padding = new Thickness(10, 4, 6, 4),
+                Child = headerRow
+            };
+            header.MouseLeftButtonDown += (s, e) => { try { DragMove(); } catch { } };
+
+            // ---- Body ----
+            _title.FontWeight = FontWeights.Bold;
+            _title.FontSize = 14;
+            _title.Foreground = light;
+            _title.TextWrapping = TextWrapping.Wrap;
+            _title.Margin = new Thickness(0, 0, 0, 8);
+
+            _detail.TextWrapping = TextWrapping.Wrap;
+            _detail.Foreground = soft;
+
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                MaxHeight = 300,
+                Margin = new Thickness(0, 0, 0, 12),
+                Content = _detail
+            };
+
+            _retry.Content = "Recalculate / Re-evaluate";
+            _disc.Content = "Disconnect and Align";
+            _move.Content = "Move with Element";
+            _close.Content = "Cancel / Close";
+            foreach (Button b in new[] { _retry, _disc, _move, _close })
+                b.Margin = new Thickness(0, 0, 0, 6);
+
+            _retry.Click += (s, e) => Fire(AlignRequest.Retry);
+            _disc.Click += (s, e) => Fire(AlignRequest.DisconnectAndAlign);
+            _move.Click += (s, e) => Fire(AlignRequest.MoveWithFamily);
+            _close.Click += (s, e) => Close();
+
+            var body = new StackPanel { Margin = new Thickness(12) };
+            body.Children.Add(_title);
+            body.Children.Add(scroll);
+            body.Children.Add(_retry);
+            body.Children.Add(_disc);
+            body.Children.Add(_move);
+            body.Children.Add(_close);
+
+            var root = new StackPanel();
+            root.Children.Add(header);
+            root.Children.Add(body);
+
+            Content = new Border
+            {
+                BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(90, 102, 122)),
+                BorderThickness = new Thickness(1),
+                Child = root
+            };
+
+            Closing += OnClosing;
+        }
+
+        private void Fire(AlignRequest req)
+        {
+            // Buttons are never disabled; while a request is running extra clicks are simply ignored.
+            if (_busy && req != AlignRequest.Cleanup) return;
+            _busy = true;
+            if (RequestAction != null) RequestAction(req);
+        }
+
+        private void OnClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (_forceClose) return;
+
+            // Does not close until the cleanup transaction has finished
+            e.Cancel = true;
+            if (_cleanupRequested) return;
+            _cleanupRequested = true;
+            Fire(AlignRequest.Cleanup);
+        }
+
+        public void ForceClose()
+        {
+            _forceClose = true;
+            try { Close(); } catch { }
+        }
+
+        /// <summary>Only toggles an internal "request running" flag; the buttons stay enabled.</summary>
+        public void SetBusy(bool busy)
+        {
+            _busy = busy;
+        }
+
+        public void SetStatus(string title, string detail)
+        {
+            _title.Text = title;
+            _detail.Text = detail;
+        }
+
+        public void AppendNote(string note)
+        {
+            _detail.Text = _detail.Text + "\n\n" + note;
+        }
+
+        public void ShowConflict(AlignSession s)
+        {
+            ConflictInfo c = s.Conflict;
+            if (c == null)
+            {
+                SetStatus("No conflicts", "There are no pending clashes.");
+                return;
+            }
+
+            Document doc = s.Document;
+            double f = 304.8;
+            string title = "Conflict on segment " + (s.NextIndex + 1) + " of " + s.TargetIds.Count;
+            string detail =
+                "Type: " + AlignEngine.KindText(c.Kind) + "\n" +
+                "Segment (orange): " + AlignEngine.Describe(doc, c.CurveId) + "\n" +
+                "Conflicting element (red): " + AlignEngine.Describe(doc, c.ConflictElementId) + "\n" +
+                "Point (mm): X=" + (c.Point.X * f).ToString("0") +
+                "  Y=" + (c.Point.Y * f).ToString("0") +
+                "  Z=" + (c.Point.Z * f).ToString("0") + "\n\n" +
+                c.Message;
+
+            if (c.Kind == ConflictKind.Frontier)
+            {
+                detail += c.RiskCount > 0
+                    ? "\n\nDomino effect: moving the family would compromise " + c.RiskCount +
+                      " branch(es) towards fixed elements:\n" + c.RiskText
+                    : "\n\nDomino effect: moving the family would only stretch free runs.";
+            }
+            else
+            {
+                detail += "\n\nResolve the conflict in Revit and press Recalculate, " +
+                          "or use 'Disconnect and Align' to detach the conflicting element from the chain.";
+            }
+
+            SetStatus(title, detail);
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    //  2) Engine
+    // ------------------------------------------------------------------------------
+    internal static class AlignEngine
+    {
+        // ------------------------- Type detection -------------------------
+
+        /// <summary>Rigid duct only (FlexDuct is a different class and is never a Duct).</summary>
+        public static bool IsDuct(Element e) { return e is Duct; }
+
+        /// <summary>An adjacent run only absorbs the movement if it is a rigid duct as well.</summary>
+        private static bool SameKind(MEPCurve a, Element b)
+        {
+            return IsDuct(a) && IsDuct(b);
+        }
+
+        private static double ParamValue(Element e, BuiltInParameter bip)
+        {
+            Parameter p = e.get_Parameter(bip);
+            return (p != null && p.HasValue) ? p.AsDouble() : 0;
+        }
+
+        /// <summary>
+        /// Half extents of the duct profile along the movement direction (rA) and across it (rB).
+        /// Round: radius on both. Rectangular / oval: width x height; width is horizontal, height vertical
+        /// (for a vertical duct the larger half dimension is used on both, which is conservative).
+        /// </summary>
+        private static void HalfExtents(MEPCurve c, XYZ u, XYZ dirD, XYZ w, out double rA, out double rB)
+        {
+            double dia = ParamValue(c, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM);
+            if (dia > 1e-6)
+            {
+                rA = dia / 2.0;
+                rB = dia / 2.0;
+            }
+            else
+            {
+                double hw = ParamValue(c, BuiltInParameter.RBS_CURVE_WIDTH_PARAM) / 2.0;
+                double hh = ParamValue(c, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM) / 2.0;
+
+                if (Math.Abs(u.Z) < 0.999)
+                {
+                    XYZ hDir = XYZ.BasisZ.Subtract(u.Multiply(u.Z)).Normalize();
+                    XYZ wDir = u.CrossProduct(hDir).Normalize();
+                    rA = hw * Math.Abs(dirD.DotProduct(wDir)) + hh * Math.Abs(dirD.DotProduct(hDir));
+                    rB = hw * Math.Abs(w.DotProduct(wDir)) + hh * Math.Abs(w.DotProduct(hDir));
+                }
+                else
+                {
+                    double m = Math.Max(hw, hh);
+                    rA = m;
+                    rB = m;
+                }
+            }
+            if (rA < 0.01) rA = 0.01;
+            if (rB < 0.01) rB = 0.01;
+        }
+
+        // ------------------------- View graphics helpers -------------------------
+
+        /// <summary>Turns Halftone on/off for one element in the view, keeping its other overrides. Needs an open Transaction.</summary>
+        public static bool TrySetHalftone(View view, ElementId id, bool on)
+        {
+            try
+            {
+                OverrideGraphicSettings o = view.GetElementOverrides(id);
+                o.SetHalftone(on);
+                view.SetElementOverrides(id, o);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Normal (non-halftone) display with a tinted projection line. Needs an open Transaction.</summary>
+        public static bool TrySetTint(View view, ElementId id, Color color)
+        {
+            try
+            {
+                OverrideGraphicSettings o = view.GetElementOverrides(id);
+                o.SetHalftone(false);
+                o.SetProjectionLineColor(color);
+                view.SetElementOverrides(id, o);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void SaveOverride(AlignSession s, View view, ElementId id)
+        {
+            if (s.SavedOverrides.ContainsKey(id)) return;
+            try { s.SavedOverrides[id] = view.GetElementOverrides(id); }
+            catch { }
+        }
+
+        /// <summary>Halftones everything visible in the view that is not in keep (saving the original overrides). Needs an open Transaction.</summary>
+        private static void HalftoneExcept(AlignSession s, Document doc, View view, HashSet<ElementId> keep)
+        {
+            ICollection<ElementId> all = new FilteredElementCollector(doc, view.Id)
+                .WhereElementIsNotElementType()
+                .ToElementIds();
+            foreach (ElementId id in all)
+            {
+                if (keep.Contains(id)) continue;
+                SaveOverride(s, view, id);
+                TrySetHalftone(view, id, true);
+            }
+        }
+
         // ------------------------- Main flow -------------------------
 
-        public static bool ProcessPending(DuctSession s, UIDocument uidoc)
+        /// <summary>
+        /// Processes the pending segments in order. Stops at the first conflict
+        /// (highlights it and returns false). Returns true if everything was aligned.
+        /// </summary>
+        public static bool ProcessPending(AlignSession s, UIDocument uidoc)
         {
             Document doc = s.Document;
             s.Conflict = null;
@@ -173,31 +1197,27 @@ namespace DuctAligner
             while (s.NextIndex < s.TargetIds.Count)
             {
                 MEPCurve p = doc.GetElement(s.TargetIds[s.NextIndex]) as MEPCurve;
-                if (p == null || !DuctUtil.IsRigidDuct(p)) { s.NextIndex++; continue; }
+                if (p == null) { s.NextIndex++; continue; }
 
-                DuctChainResult r = Evaluate(doc, s, p);
+                ChainResult r = Evaluate(doc, s, p);
 
-                if (r.AlreadyAligned)
-                {
-                    s.Note = "Duct [Id " + p.Id + "] was not moved: it is already aligned (difference " +
-                             (r.Displacement.GetLength() / DuctCfg.MmToFt).ToString("0.##") + " mm).";
-                    s.NextIndex++;
-                    continue;
-                }
+                if (r.AlreadyAligned) { s.NextIndex++; continue; }
 
                 if (r.Conflict == null)
                 {
                     // Tries the movement strategies in order; each failed attempt is rolled back completely.
-                    DuctConflictInfo firstFailure = null;
+                    ConflictInfo firstFailure = null;
                     bool applied = false;
                     for (int mode = 0; mode < 3 && !applied; mode++)
                     {
-                        DuctConflictInfo c = ApplyAlignment(doc, s, r, mode);
+                        ConflictInfo c = ApplyAlignment(doc, s, r, mode);
                         if (c == null) { applied = true; break; }
                         if (firstFailure == null) firstFailure = c;
-                        if (c.Kind != DuctConflictKind.RevitRejected) { firstFailure = c; break; }
+                        if (c.Kind != ConflictKind.RevitRejected) { firstFailure = c; break; }
                     }
                     r.Conflict = applied ? null : firstFailure;
+                    if (r.Conflict == null)
+                        foreach (ElementId id in r.ChainIds) s.MovedIds.Add(id);
                 }
 
                 if (r.Conflict != null)
@@ -212,206 +1232,106 @@ namespace DuctAligner
             return true;
         }
 
-        // ------------------------- Displacement -------------------------
+        // ------------------------- Displacement (according to the chosen guide) -------------------------
 
-        public static XYZ PivotCenter(Document doc, DuctSession s)
+        public static XYZ MidPoint(Element e)
         {
-            if (s.PivotConnectorId >= 0)
-            {
-                Connector pc = DuctUtil.FindConnector(doc, s.PivotId, s.PivotConnectorId);
-                if (pc != null) return pc.Origin;
-                if (s.PivotPointOverride != null) return s.PivotPointOverride;
-            }
-            return DuctUtil.MidPoint(doc.GetElement(s.PivotId));
+            if (e == null) return null;
+            LocationCurve lc = e.Location as LocationCurve;
+            if (lc != null) return lc.Curve.Evaluate(0.5, true);
+            LocationPoint lp = e.Location as LocationPoint;
+            if (lp != null) return lp.Point;
+            BoundingBoxXYZ bb = e.get_BoundingBox(null);
+            return bb != null ? bb.Min.Add(bb.Max).Multiply(0.5) : null;
         }
 
-        private static void AddUnique(List<XYZ> list, XYZ v)
+        public static XYZ PivotCenter(Document doc, AlignSession s)
         {
-            foreach (XYZ k in list)
-                if (k.DistanceTo(v) < 1e-6) return;
-            list.Add(v);
+            return MidPoint(doc.GetElement(s.PivotId));
         }
 
-        /// <summary>Vertical movement so the axis of a HORIZONTAL duct passes through the connector (connector pivot only).</summary>
-        private static double ZDelta(DuctSession s, Line axis, XYZ c, XYZ mid, XYZ planDisp)
+        /// <summary>
+        /// EqualizeY: keeps X and Z, equalizes Y with the pivot.  EqualizeX: keeps Y and Z, equalizes X.
+        /// If the segment is parallel to the movement direction it cannot be aligned that way.
+        /// </summary>
+        private static XYZ ComputeDisplacement(Document doc, AlignSession s, Line axis, out string error)
         {
-            if (s.PivotConnectorId < 0) return 0;
-            XYZ dir = axis.Direction;
-            if (Math.Abs(dir.Z) > DuctCfg.HorizontalMaxSlope) return 0;
-
-            double hh = dir.X * dir.X + dir.Y * dir.Y;
-            if (hh < 1e-9) return 0;
-
-            double t = ((c.X - mid.X - planDisp.X) * dir.X + (c.Y - mid.Y - planDisp.Y) * dir.Y) / hh;
-            double zOnAxis = mid.Z + planDisp.Z + dir.Z * t;
-            return c.Z - zOnAxis;
-        }
-
-        private static XYZ WithZ(DuctSession s, Line axis, XYZ c, XYZ mid, XYZ planDisp)
-        {
-            return new XYZ(planDisp.X, planDisp.Y, ZDelta(s, axis, c, mid, planDisp));
-        }
-
-        private static List<XYZ> ComputeCandidates(Document doc, DuctSession s, Line axis, out string error)
-        {
-            var list = new List<XYZ>();
             error = null;
-
             XYZ c = PivotCenter(doc, s);
-            if (c == null) { error = "The reference could not be read."; return list; }
+            if (c == null) { error = "The pivot could not be read."; return XYZ.Zero; }
 
             XYZ mid = axis.Evaluate(0.5, true);
-            if (s.Axis != DuctAxis.Auto)
+            bool useY = s.Axis == AlignAxis.EqualizeY;
+            XYZ dir = useY ? XYZ.BasisY : XYZ.BasisX;
+
+            if (Math.Abs(axis.Direction.DotProduct(dir)) > 0.999)
             {
-                bool useY = s.Axis == DuctAxis.EqualizeY;
-                XYZ dir = useY ? XYZ.BasisY : XYZ.BasisX;
+                useY = !useY;
+                dir = useY ? XYZ.BasisY : XYZ.BasisX;
                 if (Math.Abs(axis.Direction.DotProduct(dir)) > 0.999)
                 {
-                    useY = !useY;
-                    dir = useY ? XYZ.BasisY : XYZ.BasisX;
-                    if (Math.Abs(axis.Direction.DotProduct(dir)) > 0.999)
-                    {
-                        error = "The duct is vertical and there is no plan direction that aligns it.";
-                        return list;
-                    }
+                    error = "The segment is vertical and there is no plan direction that aligns it with the pivot.";
+                    return XYZ.Zero;
                 }
-                double deltaFixed = useY ? c.Y - mid.Y : c.X - mid.X;
-                list.Add(WithZ(s, axis, c, mid, dir.Multiply(deltaFixed)));
-                return list;
             }
 
-            XYZ v = new XYZ(c.X - mid.X, c.Y - mid.Y, 0);
-            XYZ uh = new XYZ(axis.Direction.X, axis.Direction.Y, 0);
-            if (uh.GetLength() < 1e-3)
-            {
-                list.Add(v);
-                return list;
-            }
-
-            uh = uh.Normalize();
-            XYZ n = new XYZ(-uh.Y, uh.X, 0);
-            double delta = v.DotProduct(n);
-            AddUnique(list, WithZ(s, axis, c, mid, n.Multiply(delta)));
-            if (Math.Abs(n.X) > 0.2) AddUnique(list, WithZ(s, axis, c, mid, new XYZ(delta / n.X, 0, 0)));
-            if (Math.Abs(n.Y) > 0.2) AddUnique(list, WithZ(s, axis, c, mid, new XYZ(0, delta / n.Y, 0)));
-            return list;
+            s.UsedAxis = useY ? AlignAxis.EqualizeY : AlignAxis.EqualizeX;
+            double delta = useY ? c.Y - mid.Y : c.X - mid.X;
+            return dir.Multiply(delta);
         }
 
-        private static XYZ ComputeDisplacement(Document doc, DuctSession s, Line axis, out string error)
-        {
-            List<XYZ> list = ComputeCandidates(doc, s, axis, out error);
-            return list.Count > 0 ? list[0] : XYZ.Zero;
-        }
-
-        // ------------------------- Chain evaluation -------------------------
+        // ------------------------- Chain evaluation (3 levels) -------------------------
 
         private enum NbResult { Ok, NoGeometry, Collapse }
 
-        private static DuctChainResult Evaluate(Document doc, DuctSession s, MEPCurve p)
+        private static ChainResult Evaluate(Document doc, AlignSession s, MEPCurve p)
         {
-            var r = new DuctChainResult { Curve = p };
+            var r = new ChainResult { Curve = p };
             r.ChainIds.Add(p.Id);
 
-            Line axis = DuctUtil.GetLine(p);
+            Line axis = GetLine(p);
             if (axis == null)
             {
-                r.Fail(DuctConflictKind.InvalidGeometry, DuctUtil.CenterOf(p), p.Id,
-                    "The duct does not have an evaluable linear geometry.");
+                r.Fail(ConflictKind.InvalidGeometry, CenterOf(p), p.Id,
+                    "The segment does not have an evaluable linear geometry.");
                 return r;
-            }
-
-            // ----- Profile shape: duct vs reference connector -----
-            if (s.PivotConnectorId >= 0)
-            {
-                Connector pc = DuctUtil.FindConnector(doc, s.PivotId, s.PivotConnectorId);
-                if (pc != null)
-                {
-                    DuctProfile dp = DuctProfiles.FromDuct(p);
-                    DuctProfile cp = DuctProfiles.FromConnector(pc);
-                    if (!DuctProfiles.ShapeCompatible(dp, cp))
-                    {
-                        r.Fail(DuctConflictKind.ProfileMismatch, pc.Origin, s.PivotId,
-                            DuctProfiles.MismatchMessage(dp, cp));
-                        return r;
-                    }
-                }
             }
 
             string err;
-            List<XYZ> candidates = ComputeCandidates(doc, s, axis, out err);
-            if (err != null || candidates.Count == 0)
+            XYZ d = ComputeDisplacement(doc, s, axis, out err);
+            if (err != null)
             {
-                r.Fail(DuctConflictKind.InvalidGeometry, DuctUtil.CenterOf(p), p.Id, err ?? "The displacement could not be calculated.");
+                r.Fail(ConflictKind.InvalidGeometry, CenterOf(p), p.Id, err);
                 return r;
             }
-            XYZ d = candidates[0];
             r.Displacement = d;
-            if (d.GetLength() < DuctCfg.AlignTolFt) { r.AlreadyAligned = true; return r; }
+            if (d.GetLength() < Cfg.AlignTolFt) { r.AlreadyAligned = true; return r; }
 
-            // ===== Pass 1: main chain through HVAC connectors =====
+            // ===== Pass 1: main chain through connectors =====
             var movers = new HashSet<ElementId> { p.Id };
             var queue = new Queue<Element>();
             queue.Enqueue(p);
 
             var neighbours = new Dictionary<ElementId, List<XYZ>>();
-            DuctConflictInfo profileFail = null;
 
             while (queue.Count > 0)
             {
                 Element cur = queue.Dequeue();
-
-                // Air terminals hosted on a moving duct travel with it
-                if (cur is Duct)
+                foreach (Connector c in GetConnectors(cur))
                 {
-                    foreach (Element h in DuctUtil.HostedTerminals(cur))
-                    {
-                        if (movers.Contains(h.Id) || h.Id.Equals(s.PivotId)) continue;
-                        if (cur.Id.Equals(p.Id)) r.HostedIds.Add(h.Id);
-                        movers.Add(h.Id);
-                        r.ChainIds.Add(h.Id);
-                        queue.Enqueue(h);
-                    }
-                }
-
-                foreach (Connector c in DuctUtil.GetConnectors(cur))
-                {
-                    foreach (Connector other in DuctUtil.GetRefs(c, cur))
+                    foreach (Connector other in GetRefs(c, cur))
                     {
                         Element o = other.Owner;
                         if (o == null || movers.Contains(o.Id)) continue;
 
-                        // The pivot never moves and is never a boundary: only record the link to detach it on apply
-                        if (o.Id.Equals(s.PivotId))
-                        {
-                            r.PivotLinks.Add(new KeyValuePair<Connector, Connector>(c, other));
-                            continue;
-                        }
-
-                        if (DuctUtil.IsMover(o))
+                        if (IsFitting(o))
                         {
                             movers.Add(o.Id);
                             r.ChainIds.Add(o.Id);
                             queue.Enqueue(o);
                         }
-                        else if (DuctUtil.IsRigidDuct(o))
+                        else if (o is MEPCurve && SameKind(p, o))
                         {
-                            // Same SHAPE required; different sizes are allowed
-                            if (!DuctProfiles.Compatible(c, other))
-                            {
-                                if (profileFail == null)
-                                    profileFail = new DuctConflictInfo
-                                    {
-                                        Kind = DuctConflictKind.ProfileMismatch,
-                                        Point = other.Origin,
-                                        ConflictElementId = o.Id,
-                                        Message = DuctProfiles.MismatchMessage(
-                                            DuctProfiles.FromConnector(c), DuctProfiles.FromConnector(other))
-                                    };
-                                continue;
-                            }
-
-                            // Adjacent rigid duct: it is NEVER dragged along (same as AlignPipes). Its far end stays
-                            // fixed and its near end follows through Revit's connection logic.
                             List<XYZ> list;
                             if (!neighbours.TryGetValue(o.Id, out list))
                             {
@@ -422,13 +1342,13 @@ namespace DuctAligner
                         }
                         else
                         {
-                            // Boundary: DuctAccessory, FlexDuct, equipment, other families
-                            DuctFrontierInfo known = null;
-                            foreach (DuctFrontierInfo f in r.Frontiers)
+                            // Boundary family (box, device, equipment, junction box...). Every connector pair is kept.
+                            FrontierInfo known = null;
+                            foreach (FrontierInfo f in r.Frontiers)
                                 if (f.Family.Id.Equals(o.Id)) { known = f; break; }
                             if (known == null)
                             {
-                                known = new DuctFrontierInfo { Family = o, ChainSide = c, FamilySide = other };
+                                known = new FrontierInfo { Family = o, ChainSide = c, FamilySide = other };
                                 r.Frontiers.Add(known);
                                 r.FrontierIds.Add(o.Id);
                             }
@@ -437,56 +1357,50 @@ namespace DuctAligner
                     }
                 }
             }
-            foreach (ElementId mid in movers) r.MoverIds.Add(mid);
 
-            if (profileFail != null)
-            {
-                r.Fail(profileFail.Kind, profileFail.Point, profileFail.ConflictElementId, profileFail.Message);
-                return r;
-            }
+            r.MoverIds = movers;
 
-            // ===== Pass 2: boundaries + domino effect =====
-            foreach (DuctFrontierInfo fi in r.Frontiers)
+            // Adjacent ducts are part of the active chain (shown orange, adjusted with the move)
+            foreach (ElementId nid in neighbours.Keys) r.ChainIds.Add(nid);
+
+            // ===== Pass 2: boundary families + domino effect =====
+            foreach (FrontierInfo fi in r.Frontiers)
             {
                 AnalyzeDomino(doc, p, d, fi, r.ChainIds);
 
-                if (s.DisconnectAll || s.Policies.ContainsKey(fi.Family.Id)) continue;
+                if (s.DisconnectAll || s.Policies.ContainsKey(fi.Family.Id)) continue;   // the user already decided
 
-                string what = DuctUtil.IsDuctAccessory(fi.Family) ? "a duct accessory"
-                            : DuctUtil.IsFlexDuct(fi.Family) ? "a flexible duct"
-                            : "a boundary family";
-                DuctConflictInfo cf = r.Fail(DuctConflictKind.Frontier, fi.FamilySide.Origin, fi.Family.Id,
-                    "The chain touches " + what + ". Choose 'Disconnect and Align' (aligns only the duct) " +
-                    "or 'Move with Element' (the element moves together with the chain).");
+                ConflictInfo cf = r.Fail(ConflictKind.Frontier, fi.FamilySide.Origin, fi.Family.Id,
+                    "The chain touches a boundary family. Choose 'Disconnect and Align' (aligns only the segment) " +
+                    "or 'Move with Element' (the family moves together with the chain).");
                 cf.RiskCount = fi.Risks.Count;
                 cf.RiskText = string.Join("\n", fi.Risks.Select(k =>
-                    "• " + DuctUtil.Describe(doc, k.Blocker == null ? ElementId.InvalidElementId : k.Blocker.Id) +
+                    "• " + Describe(doc, k.Blocker == null ? ElementId.InvalidElementId : k.Blocker.Id) +
                     " — " + k.Reason));
                 return r;
             }
 
-            // ===== Adjacent rigid runs: only a REAL collapse blocks (no skew errors) =====
+            // ===== Adjacent runs: only a REAL collapse blocks (no skew errors) =====
             foreach (var kv in neighbours)
             {
                 MEPCurve q = doc.GetElement(kv.Key) as MEPCurve;
                 if (q == null) continue;
-                r.ChainIds.Add(q.Id);
 
-                if (kv.Value.Count > 1) continue;
+                if (kv.Value.Count > 1) continue;   // both ends move: it is only translated
 
                 XYZ near;
                 double amount;
                 NbResult nb = CheckNeighbour(q, kv.Value[0], d, out near, out amount);
                 if (nb != NbResult.Collapse) continue;
 
-                r.Fail(DuctConflictKind.NoSlack, near, q.Id,
-                    "An adjacent duct would collapse or invert (it is missing " +
-                    (amount / DuctCfg.MmToFt).ToString("0.#") + " mm of length to follow the movement).");
+                r.Fail(ConflictKind.NoSlack, near, q.Id,
+                    "An adjacent run would collapse or invert (it is missing " +
+                    (amount / Cfg.MmToFt).ToString("0.#") + " mm of length to follow the movement).");
                 return r;
             }
 
             // ===== Pass 3: physical collision =====
-            DuctConflictInfo col = CheckCollisions(doc, s, p, axis, d, r);
+            ConflictInfo col = CheckCollisions(doc, s, p, axis, d, r);
             if (col != null) r.Conflict = col;
 
             return r;
@@ -501,7 +1415,7 @@ namespace DuctAligner
             near = junction;
             amountFt = 0;
 
-            Line ql = DuctUtil.GetLine(q);
+            Line ql = GetLine(q);
             if (ql == null) return NbResult.NoGeometry;
 
             XYZ e0 = ql.GetEndPoint(0), e1 = ql.GetEndPoint(1);
@@ -512,7 +1426,7 @@ namespace DuctAligner
             if (v.GetLength() < 1e-9) return NbResult.NoGeometry;
             XYZ v2 = near.Add(d).Subtract(far);
 
-            double minLen = DuctCfg.MinNeighbourLengthMm * DuctCfg.MmToFt;
+            double minLen = Cfg.MinNeighbourLengthMm * Cfg.MmToFt;
             double len2 = v2.GetLength();
             bool flipped = v2.DotProduct(v) <= 0;
             if (flipped || len2 < minLen)
@@ -523,29 +1437,31 @@ namespace DuctAligner
             return NbResult.Ok;
         }
 
-        // ------------------------- Domino effect -------------------------
-
-        private static void AnalyzeDomino(Document doc, MEPCurve p, XYZ d, DuctFrontierInfo fi, HashSet<ElementId> chainIds)
+        /// <summary>
+        /// Domino effect: leaves through the OTHER connectors of the boundary family and checks whether moving
+        /// it would drag a third fixed element or only stretch free runs.
+        /// </summary>
+        private static void AnalyzeDomino(Document doc, MEPCurve p, XYZ d, FrontierInfo fi, HashSet<ElementId> chainIds)
         {
             var visited = new HashSet<ElementId>(chainIds) { fi.Family.Id };
 
-            foreach (Connector fc in DuctUtil.GetConnectors(fi.Family))
+            foreach (Connector fc in GetConnectors(fi.Family))
             {
                 bool isJoint = false;
                 foreach (Connector[] pr in fi.Pairs)
                     if (pr[1].Id == fc.Id) { isJoint = true; break; }
-                if (isJoint) continue;
+                if (isJoint) continue;   // joints with our chain
 
-                foreach (Connector first in DuctUtil.GetRefs(fc, fi.Family))
+                foreach (Connector first in GetRefs(fc, fi.Family))
                 {
                     if (first.Owner == null || visited.Contains(first.Owner.Id)) continue;
-                    DuctDominoRisk risk = TraceBranch(d, fc, first, visited);
+                    DominoRisk risk = TraceBranch(p, d, fc, first, visited);
                     if (risk != null) fi.Risks.Add(risk);
                 }
             }
         }
 
-        private static DuctDominoRisk TraceBranch(XYZ d, Connector fc, Connector first, HashSet<ElementId> visited)
+        private static DominoRisk TraceBranch(MEPCurve p, XYZ d, Connector fc, Connector first, HashSet<ElementId> visited)
         {
             var queue = new Queue<KeyValuePair<Element, Connector>>();
             queue.Enqueue(new KeyValuePair<Element, Connector>(first.Owner, first));
@@ -558,69 +1474,67 @@ namespace DuctAligner
                 Connector entry = kv.Value;
                 if (o == null || visited.Contains(o.Id) || !seen.Add(o.Id)) continue;
 
-                if (DuctUtil.IsMover(o))
+                if (IsFitting(o))
                 {
-                    foreach (Connector c in DuctUtil.GetConnectors(o))
+                    // Elbows / tees: the branch continues (they move with the family)
+                    foreach (Connector c in GetConnectors(o))
                     {
                         if (c.Id == entry.Id) continue;
-                        foreach (Connector other in DuctUtil.GetRefs(c, o))
+                        foreach (Connector other in GetRefs(c, o))
                             queue.Enqueue(new KeyValuePair<Element, Connector>(other.Owner, other));
                     }
                 }
-                else if (DuctUtil.IsRigidDuct(o))
+                else if (o is MEPCurve && SameKind(p, o))
                 {
                     XYZ near;
                     double amount;
                     NbResult nb = CheckNeighbour((MEPCurve)o, entry.Origin, d, out near, out amount);
                     if (nb == NbResult.Collapse)
-                        return new DuctDominoRisk
+                        return new DominoRisk
                         {
                             OnFamily = fc,
                             FirstOther = first,
                             Blocker = o,
                             Point = near,
-                            Reason = "the duct does not have enough length to absorb the movement"
+                            Reason = "the run does not have enough length to absorb the movement"
                         };
                 }
                 else
                 {
-                    return new DuctDominoRisk
+                    // Another fixed family connected: moving it would drag it along
+                    return new DominoRisk
                     {
                         OnFamily = fc,
                         FirstOther = first,
                         Blocker = o,
                         Point = entry.Origin,
-                        Reason = "connected element that would be dragged along"
+                        Reason = "connected family that would be dragged along"
                     };
                 }
             }
             return null;
         }
 
-        // ------------------------- Collision (sweep with the real profile) -------------------------
+        // ------------------------- Collision (sweep) -------------------------
 
-        private static DuctConflictInfo CheckCollisions(Document doc, DuctSession s, MEPCurve p, Line axis, XYZ d, DuctChainResult r)
+        private static ConflictInfo CheckCollisions(Document doc, AlignSession s, MEPCurve p, Line axis, XYZ d, ChainResult r)
         {
             XYZ u = axis.Direction;
 
             double along = d.DotProduct(u);
             XYZ dPerp = d.Subtract(u.Multiply(along));
             double dl = dPerp.GetLength();
-            if (dl < 1e-6) return null;
+            if (dl < 1e-6) return null;                             // it only slides along its own axis
 
             XYZ dirD = dPerp.Normalize();
             XYZ w = u.CrossProduct(dirD);
             if (w.GetLength() < 1e-9) return null;
             w = w.Normalize();
 
-            // True dimensions: half extent of the profile along the sweep directions
-            DuctProfile prof = DuctProfiles.FromDuct(p);
-            XYZ wDir, hDir;
-            DuctProfiles.CrossSectionAxes(p, u, out wDir, out hDir);
-            double rA = DuctProfiles.HalfExtent(prof, wDir, hDir, dirD);   // along the displacement
-            double rB = DuctProfiles.HalfExtent(prof, wDir, hDir, w);      // across it
+            double rA, rB;
+            HalfExtents(p, u, dirD, w, out rA, out rB);
 
-            double shrink = DuctCfg.SweepEndShrinkMm * DuctCfg.MmToFt;
+            double shrink = Cfg.SweepEndShrinkMm * Cfg.MmToFt;
             double length = axis.Length + Math.Abs(along) - 2 * shrink;
             if (length <= 0) return null;
             XYZ start = axis.GetEndPoint(0).Add(u.Multiply(shrink + Math.Min(0, along)));
@@ -650,22 +1564,31 @@ namespace DuctAligner
             XYZ shift = u.Multiply(length);
             var all = new List<XYZ>(corners);
             foreach (XYZ k in corners) all.Add(k.Add(shift));
-            double pad = DuctCfg.MmToFt;
+            double pad = Cfg.MmToFt;
             XYZ sMin = new XYZ(all.Min(q => q.X) - pad, all.Min(q => q.Y) - pad, all.Min(q => q.Z) - pad);
             XYZ sMax = new XYZ(all.Max(q => q.X) + pad, all.Max(q => q.Y) + pad, all.Max(q => q.Z) + pad);
 
+            // Excluded: the chain, the boundaries (already analysed) and the other targets (they also move)
             var exclude = new HashSet<ElementId>(r.ChainIds);
             foreach (ElementId id in r.FrontierIds) exclude.Add(id);
             foreach (ElementId id in s.TargetIds) exclude.Add(id);
             exclude.Add(p.Id);
+
+            // The pivot (and fittings attached to it) is not a clash: aligning with an orthogonal or
+            // vertical duct leaves the segment crossing it by definition.
             exclude.Add(s.PivotId);
+            Element pivotEl = doc.GetElement(s.PivotId);
+            if (pivotEl != null)
+                foreach (Connector pc in GetConnectors(pivotEl))
+                    foreach (Connector po in GetRefs(pc, pivotEl))
+                        if (po.Owner != null && IsFitting(po.Owner)) exclude.Add(po.Owner.Id);
 
             ICollection<ElementId> hits;
             try
             {
                 hits = new FilteredElementCollector(doc)
                     .WhereElementIsNotElementType()
-                    .WherePasses(new ElementMulticategoryFilter(new List<BuiltInCategory>(DuctCfg.CollisionCategories)))
+                    .WherePasses(new ElementMulticategoryFilter(new List<BuiltInCategory>(Cfg.CollisionCategories)))
                     .WherePasses(new BoundingBoxIntersectsFilter(new Outline(sMin, sMax)))
                     .WherePasses(new ElementIntersectsSolidFilter(sweep))
                     .ToElementIds();
@@ -683,7 +1606,7 @@ namespace DuctAligner
                 if (exclude.Contains(id)) continue;
                 Element el = doc.GetElement(id);
                 if (el == null) continue;
-                if (el is MEPCurve || DuctUtil.IsMover(el)) continue;   // ducts / fittings / terminals never block
+                if (el is MEPCurve || IsFitting(el)) continue;   // ducts / pipes / fittings never block
                 XYZ pt = IntersectionCenter(el, sMin, sMax);
                 double dist = pt.DistanceTo(start);
                 if (dist < bestDist) { bestDist = dist; bestPt = pt; bestEl = el; }
@@ -691,8 +1614,8 @@ namespace DuctAligner
 
             if (bestEl == null) return null;
 
-            return r.Fail(DuctConflictKind.Collision, bestPt, bestEl.Id,
-                "The duct's displacement (" + DuctProfiles.Describe(prof) + ") intersects another element of the model.");
+            return r.Fail(ConflictKind.Collision, bestPt, bestEl.Id,
+                "The segment's displacement intersects another element of the model.");
         }
 
         private static XYZ IntersectionCenter(Element el, XYZ sMin, XYZ sMax)
@@ -707,19 +1630,19 @@ namespace DuctAligner
             return mn.Add(mx).Multiply(0.5);
         }
 
-        // ------------------------- Apply alignment (single Transaction) -------------------------
+        // ------------------------- Apply the alignment (single Transaction) -------------------------
 
         /// <summary>
-        /// mode 0: move only the duct (hosted terminals follow it; fittings and adjacent runs adjust by themselves).
-        /// mode 1: move the duct and all its fittings / terminals together as one group.
-        /// mode 2: reassign the duct's location curve.
+        /// mode 0: move the segment like Revit's own Move / drag (connected fittings and runs follow).
+        /// mode 1: move the segment and all its fittings together as one group.
+        /// mode 2: reassign the segment's location curve.
         /// </summary>
-        private static DuctConflictInfo ApplyAlignment(Document doc, DuctSession s, DuctChainResult r, int mode)
+        private static ConflictInfo ApplyAlignment(Document doc, AlignSession s, ChainResult r, int mode)
         {
             MEPCurve p = r.Curve;
-            var pre = new DuctRollbackPreprocessor();
+            var pre = new RollbackOnErrorPreprocessor();
 
-            using (var t = new Transaction(doc, "Align duct"))
+            using (var t = new Transaction(doc, "Align segment"))
             {
                 t.Start();
                 try
@@ -729,24 +1652,18 @@ namespace DuctAligner
                     fho.SetClearAfterRollback(true);
                     t.SetFailureHandlingOptions(fho);
 
-                    // 0) Detach chain from pivot (pivot never moves)
-                    foreach (var link in r.PivotLinks)
-                    {
-                        try { link.Key.DisconnectFrom(link.Value); } catch { }
-                    }
-
-                    // 1) User decisions on boundaries
+                    // 1) User decisions about boundary families
                     bool movedFamily = false;
-                    foreach (DuctFrontierInfo fi in r.Frontiers)
+                    foreach (FrontierInfo fi in r.Frontiers)
                     {
-                        DuctFrontierPolicy pol;
+                        FrontierPolicy pol;
                         if (!s.Policies.TryGetValue(fi.Family.Id, out pol))
                         {
                             if (!s.DisconnectAll) continue;
-                            pol = DuctFrontierPolicy.Disconnect;
+                            pol = FrontierPolicy.Disconnect;
                         }
 
-                        if (pol == DuctFrontierPolicy.Disconnect)
+                        if (pol == FrontierPolicy.Disconnect)
                         {
                             foreach (Connector[] pr in fi.Pairs)
                             {
@@ -756,32 +1673,32 @@ namespace DuctAligner
                         }
                         else
                         {
-                            foreach (DuctDominoRisk risk in fi.Risks)
+                            // Disconnects the branches that would compromise a third fixed element
+                            foreach (DominoRisk risk in fi.Risks)
                                 risk.OnFamily.DisconnectFrom(risk.FirstOther);
 
                             ElementTransformUtils.MoveElement(doc, fi.Family.Id, r.Displacement);
                             movedFamily = true;
+                            s.FamilyMoved = true;
                         }
                     }
 
-                    // 2) Align (recalculate remaining delta if a boundary moved)
+                    // 2) Align the segment (if the family moved, what is left is recomputed)
                     XYZ d = r.Displacement;
                     if (movedFamily)
                     {
                         doc.Regenerate();
-                        Line now = DuctUtil.GetLine(p);
+                        Line now = GetLine(p);
                         string err = null;
                         d = now != null ? ComputeDisplacement(doc, s, now, out err) : XYZ.Zero;
                         if (err != null) d = XYZ.Zero;
                     }
 
-                    if (d.GetLength() >= DuctCfg.AlignTolFt)
+                    if (d.GetLength() >= Cfg.AlignTolFt)
                     {
                         if (mode == 0)
                         {
-                            var ids = new List<ElementId> { p.Id };
-                            foreach (ElementId hid in r.HostedIds) ids.Add(hid);
-                            ElementTransformUtils.MoveElements(doc, ids, d);
+                            ElementTransformUtils.MoveElement(doc, p.Id, d);
                         }
                         else if (mode == 1)
                         {
@@ -804,23 +1721,27 @@ namespace DuctAligner
                     string detail = string.IsNullOrEmpty(pre.ErrorText) ? "." : ": " + pre.ErrorText;
                     if (pre.FailingIds.Count > 0)
                         detail += "\nElements involved: " +
-                                  string.Join("; ", pre.FailingIds.Select(id => DuctUtil.Describe(doc, id)));
-                    return r.Fail(DuctConflictKind.RevitRejected, DuctUtil.CenterOf(p), p.Id,
+                                  string.Join("; ", pre.FailingIds.Select(id => Describe(doc, id)));
+                    return r.Fail(ConflictKind.RevitRejected, CenterOf(p), p.Id,
                         "Revit rejected the adjustment" + detail);
                 }
                 catch (Exception ex)
                 {
                     if (t.GetStatus() == TransactionStatus.Started) t.RollBack();
-                    return r.Fail(DuctConflictKind.RevitRejected, DuctUtil.CenterOf(p), p.Id,
+                    return r.Fail(ConflictKind.RevitRejected, CenterOf(p), p.Id,
                         "Revit rejected the adjustment: " + ex.Message);
                 }
             }
         }
 
-        public static int DisconnectConflictElement(DuctSession s)
+        /// <summary>
+        /// "Disconnect and Align" for non-boundary conflicts: detaches the conflicting element from the chain.
+        /// Returns the number of connections removed.
+        /// </summary>
+        public static int DisconnectConflictElement(AlignSession s)
         {
             Document doc = s.Document;
-            DuctConflictInfo c = s.Conflict;
+            ConflictInfo c = s.Conflict;
             if (c == null || c.ConflictElementId == null || c.ConflictElementId.Equals(ElementId.InvalidElementId)) return 0;
             if (c.ConflictElementId.Equals(c.CurveId)) return 0;
 
@@ -828,8 +1749,8 @@ namespace DuctAligner
             if (ce == null) return 0;
 
             var pairs = new List<Connector[]>();
-            foreach (Connector k in DuctUtil.GetConnectors(ce))
-                foreach (Connector o in DuctUtil.GetRefs(k, ce))
+            foreach (Connector k in GetConnectors(ce))
+                foreach (Connector o in GetRefs(k, ce))
                     if (o.Owner != null && c.ChainIds.Contains(o.Owner.Id))
                         pairs.Add(new[] { k, o });
 
@@ -852,12 +1773,29 @@ namespace DuctAligner
             return pairs.Count;
         }
 
-        // ------------------------- Highlight + Section Box -------------------------
+        // ------------------------- Highlight + Halftone + Section Box -------------------------
 
-        private static void HighlightConflict(DuctSession s, UIDocument uidoc)
+        /// <summary>Conflict element + active chain + everything directly connected to the conflict element.</summary>
+        private static HashSet<ElementId> BuildConflictKeepSet(Document doc, ConflictInfo c)
+        {
+            var keep = new HashSet<ElementId>(c.ChainIds);
+            keep.Add(c.CurveId);
+            if (!c.ConflictElementId.Equals(ElementId.InvalidElementId))
+            {
+                keep.Add(c.ConflictElementId);
+                Element ce = doc.GetElement(c.ConflictElementId);
+                if (ce != null)
+                    foreach (Connector k in GetConnectors(ce))
+                        foreach (Connector o in GetRefs(k, ce))
+                            if (o.Owner != null) keep.Add(o.Owner.Id);
+            }
+            return keep;
+        }
+
+        private static void HighlightConflict(AlignSession s, UIDocument uidoc)
         {
             Document doc = s.Document;
-            DuctConflictInfo c = s.Conflict;
+            ConflictInfo c = s.Conflict;
             View view = doc.ActiveView;
             s.ViewId = view.Id;
 
@@ -865,7 +1803,7 @@ namespace DuctAligner
             OverrideGraphicSettings red = BuildOverride(new Color(255, 0, 0), solidFill);
             OverrideGraphicSettings orange = BuildOverride(new Color(255, 140, 0), solidFill);
 
-            using (var t = new Transaction(doc, "Highlight duct clash"))
+            using (var t = new Transaction(doc, "Highlight clash"))
             {
                 t.Start();
                 try
@@ -874,18 +1812,20 @@ namespace DuctAligner
                     foreach (ElementId id in c.ChainIds)
                         if (!id.Equals(c.ConflictElementId)) orangeIds.Add(id);
 
-                    HalftoneExcept(s, doc, view, BuildConflictKeepSet(s, doc, c));
+                    // 1) Halftone for everything NOT connected to the conflict (kept until the clash is resolved)
+                    HashSet<ElementId> keep = BuildConflictKeepSet(doc, c);
+                    HalftoneExcept(s, doc, view, keep);
 
+                    // 2) Save previous state of the highlighted elements
                     var toSave = new List<ElementId>(orangeIds);
                     if (!c.ConflictElementId.Equals(ElementId.InvalidElementId)) toSave.Add(c.ConflictElementId);
-
                     foreach (ElementId id in toSave)
                     {
                         if (doc.GetElement(id) == null) continue;
-                        if (!s.SavedOverrides.ContainsKey(id))
-                            s.SavedOverrides[id] = view.GetElementOverrides(id);
+                        SaveOverride(s, view, id);
                     }
 
+                    // 3) Orange: segment + chain. Red: boundary / obstacle (normal display, no halftone)
                     foreach (ElementId id in orangeIds)
                         if (doc.GetElement(id) != null) view.SetElementOverrides(id, orange);
 
@@ -893,6 +1833,7 @@ namespace DuctAligner
                         doc.GetElement(c.ConflictElementId) != null)
                         view.SetElementOverrides(c.ConflictElementId, red);
 
+                    // 4) Section Box (3D only), automatically sized towards the current conflict
                     ApplySectionBox(s, doc, view);
 
                     t.Commit();
@@ -909,41 +1850,43 @@ namespace DuctAligner
             ZoomToConflict(s, uidoc);
         }
 
-        private static HashSet<ElementId> BuildConflictKeepSet(DuctSession s, Document doc, DuctConflictInfo c)
+        /// <summary>
+        /// Palette phase: keeps Halftone on everything except the moved chain, the pivot and the targets,
+        /// so the user can judge the result.
+        /// </summary>
+        public static void ApplyFocusHalftone(AlignSession s, UIDocument uidoc)
         {
-            var keep = new HashSet<ElementId>(c.ChainIds);
-            keep.Add(c.CurveId);
-            keep.Add(s.PivotId);
-            if (!c.ConflictElementId.Equals(ElementId.InvalidElementId))
-            {
-                keep.Add(c.ConflictElementId);
-                Element ce = doc.GetElement(c.ConflictElementId);
-                if (ce != null)
-                    foreach (Connector k in DuctUtil.GetConnectors(ce))
-                        foreach (Connector o in DuctUtil.GetRefs(k, ce))
-                            if (o.Owner != null) keep.Add(o.Owner.Id);
-            }
-            return keep;
-        }
+            Document doc = s.Document;
+            View view = doc.ActiveView;
+            s.ViewId = view.Id;
 
-        private static void HalftoneExcept(DuctSession s, Document doc, View view, HashSet<ElementId> keep)
-        {
-            ICollection<ElementId> all = new FilteredElementCollector(doc, view.Id)
-                .WhereElementIsNotElementType()
-                .ToElementIds();
-            foreach (ElementId id in all)
+            var keep = new HashSet<ElementId>(s.MovedIds);
+            keep.Add(s.PivotId);
+            foreach (ElementId id in s.TargetIds) keep.Add(id);
+
+            using (var t = new Transaction(doc, "Halftone focus"))
             {
-                if (keep.Contains(id)) continue;
+                t.Start();
                 try
                 {
-                    if (!s.SavedOverrides.ContainsKey(id)) s.SavedOverrides[id] = view.GetElementOverrides(id);
-                    DuctUtil.TrySetHalftone(view, id, true);
+                    HalftoneExcept(s, doc, view, keep);
+                    t.Commit();
+                    s.VisualsActive = true;
                 }
-                catch { }
+                catch
+                {
+                    if (t.GetStatus() == TransactionStatus.Started) t.RollBack();
+                    s.SavedOverrides.Clear();
+                }
+            }
+
+            if (uidoc != null)
+            {
+                try { uidoc.RefreshActiveView(); } catch { }
             }
         }
 
-        private static void ApplySectionBox(DuctSession s, Document doc, View view)
+        private static void ApplySectionBox(AlignSession s, Document doc, View view)
         {
             View3D v3 = view as View3D;
             if (v3 == null) return;
@@ -956,11 +1899,17 @@ namespace DuctAligner
             }
 
             BoundingBoxXYZ focus = ComputeFocusBox(s, doc);
-            v3.SetSectionBox(new BoundingBoxXYZ { Min = focus.Min, Max = focus.Max, Transform = Transform.Identity });
+            var box = new BoundingBoxXYZ
+            {
+                Min = focus.Min,
+                Max = focus.Max,
+                Transform = Transform.Identity
+            };
+            v3.SetSectionBox(box);
             v3.IsSectionBoxActive = true;
         }
 
-        private static void ZoomToConflict(DuctSession s, UIDocument uidoc)
+        private static void ZoomToConflict(AlignSession s, UIDocument uidoc)
         {
             if (uidoc == null || s.Conflict == null) return;
             Document doc = s.Document;
@@ -992,9 +1941,11 @@ namespace DuctAligner
             }
         }
 
-        private static BoundingBoxXYZ ComputeFocusBox(DuctSession s, Document doc)
+        /// <summary>Focus box around the current conflict; the margin is computed automatically.</summary>
+        private static BoundingBoxXYZ ComputeFocusBox(AlignSession s, Document doc)
         {
-            DuctConflictInfo c = s.Conflict;
+            ConflictInfo c = s.Conflict;
+
             double x0 = c.Point.X, y0 = c.Point.Y, z0 = c.Point.Z;
             double x1 = x0, y1 = y0, z1 = z0;
 
@@ -1012,7 +1963,7 @@ namespace DuctAligner
             }
 
             MEPCurve p = doc.GetElement(c.CurveId) as MEPCurve;
-            Line axis = p != null ? DuctUtil.GetLine(p) : null;
+            Line axis = p != null ? GetLine(p) : null;
             if (axis != null)
             {
                 XYZ e0 = axis.GetEndPoint(0), e1 = axis.GetEndPoint(1);
@@ -1020,9 +1971,9 @@ namespace DuctAligner
             }
 
             double ext = Math.Max(x1 - x0, Math.Max(y1 - y0, z1 - z0));
-            double m = ext * DuctCfg.FocusMarginFactor;
-            m = Math.Max(m, DuctCfg.FocusMarginMinMm * DuctCfg.MmToFt);
-            m = Math.Min(m, DuctCfg.FocusMarginMaxMm * DuctCfg.MmToFt);
+            double m = ext * Cfg.FocusMarginFactor;
+            m = Math.Max(m, Cfg.FocusMarginMinMm * Cfg.MmToFt);
+            m = Math.Min(m, Cfg.FocusMarginMaxMm * Cfg.MmToFt);
 
             return new BoundingBoxXYZ
             {
@@ -1031,7 +1982,9 @@ namespace DuctAligner
             };
         }
 
-        public static void ClearVisuals(DuctSession s, UIDocument uidoc)
+        // ------------------------- Restore -------------------------
+
+        public static void ClearVisuals(AlignSession s, UIDocument uidoc)
         {
             if (!s.VisualsActive && s.SavedOverrides.Count == 0 && !s.SectionSaved) return;
 
@@ -1040,7 +1993,7 @@ namespace DuctAligner
 
             if (view != null)
             {
-                using (var t = new Transaction(doc, "Restore view after duct clash"))
+                using (var t = new Transaction(doc, "Restore view after clash"))
                 {
                     t.Start();
                     try
@@ -1075,6 +2028,8 @@ namespace DuctAligner
             }
         }
 
+        // ------------------------- Utilities -------------------------
+
         private static OverrideGraphicSettings BuildOverride(Color color, ElementId solidFill)
         {
             var o = new OverrideGraphicSettings();
@@ -1099,191 +2054,536 @@ namespace DuctAligner
             return fpe != null ? fpe.Id : ElementId.InvalidElementId;
         }
 
-        public static string KindText(DuctConflictKind k)
+        private static Line GetLine(MEPCurve p)
+        {
+            LocationCurve lc = p.Location as LocationCurve;
+            return lc != null ? lc.Curve as Line : null;
+        }
+
+        private static XYZ CenterOf(Element e)
+        {
+            BoundingBoxXYZ bb = e.get_BoundingBox(null);
+            if (bb != null) return bb.Min.Add(bb.Max).Multiply(0.5);
+            LocationPoint lp = e.Location as LocationPoint;
+            return lp != null ? lp.Point : XYZ.Zero;
+        }
+
+        /// <summary>Duct fittings: they move with the segment.</summary>
+        private static bool IsFitting(Element e)
+        {
+            FamilyInstance fi = e as FamilyInstance;
+            if (fi == null || e.Category == null) return false;
+
+            bool inCategory = false;
+            foreach (BuiltInCategory bic in Cfg.FittingCategories)
+                if (e.Category.Id.Equals(new ElementId(bic))) { inCategory = true; break; }
+            if (!inCategory) return false;
+
+            // Every duct fitting (elbows, tees, unions, transitions...) travels with the chain.
+            // Only families of OTHER categories (air terminals, accessories, equipment...) are boundaries.
+            return true;
+        }
+
+        public static List<Connector> GetConnectors(Element e)
+        {
+            var list = new List<Connector>();
+            if (e == null) return list;
+
+            ConnectorManager cm = null;
+            MEPCurve mc = e as MEPCurve;
+            if (mc != null) cm = mc.ConnectorManager;
+            else
+            {
+                FamilyInstance fi = e as FamilyInstance;
+                if (fi != null && fi.MEPModel != null) cm = fi.MEPModel.ConnectorManager;
+            }
+
+            if (cm != null)
+                foreach (Connector c in cm.Connectors) list.Add(c);
+            return list;
+        }
+
+        private static List<Connector> GetRefs(Connector c, Element self)
+        {
+            var list = new List<Connector>();
+            if (!c.IsConnected) return list;
+            foreach (Connector other in c.AllRefs)
+            {
+                if (other.Owner == null) continue;
+                if (other.Owner.Id.Equals(self.Id)) continue;
+                if (other.Owner is MEPSystem) continue;
+                list.Add(other);
+            }
+            return list;
+        }
+
+        public static string Describe(Document doc, ElementId id)
+        {
+            Element e = (id == null || id.Equals(ElementId.InvalidElementId)) ? null : doc.GetElement(id);
+            if (e == null) return "—";
+            string cat = e.Category != null ? e.Category.Name : "Element";
+            return cat + " · " + e.Name + " [Id " + id + "]";
+        }
+
+        public static string KindText(ConflictKind k)
         {
             switch (k)
             {
-                case DuctConflictKind.Frontier: return "Boundary element in the chain";
-                case DuctConflictKind.NoSlack: return "Adjacent duct is too short";
-                case DuctConflictKind.Skew: return "Adjacent duct would end up skewed";
-                case DuctConflictKind.Collision: return "Geometric collision";
-                case DuctConflictKind.RevitRejected: return "Revit rejected the adjustment";
-                case DuctConflictKind.ProfileMismatch: return "Incompatible duct profile shape";
+                case ConflictKind.Frontier: return "Boundary family in the chain";
+                case ConflictKind.NoSlack: return "Adjacent run would collapse";
+                case ConflictKind.Collision: return "Geometric collision";
+                case ConflictKind.RevitRejected: return "Revit rejected the adjustment";
                 default: return "Geometry cannot be evaluated";
             }
         }
     }
 
     // ------------------------------------------------------------------------------
-    //  API bridge (ExternalEvent)
+    //  Revit errors / warnings handling during the alignment
     // ------------------------------------------------------------------------------
-    internal sealed class DuctExternalHandler : IExternalEventHandler
+    internal sealed class RollbackOnErrorPreprocessor : IFailuresPreprocessor
     {
-        public DuctAlignRequest Request;
-        public DuctSession Session;
-        public DuctAlignWindow Window;
+        public string ErrorText;
+        public List<ElementId> FailingIds = new List<ElementId>();
 
-        public void Execute(UIApplication app)
+        public FailureProcessingResult PreprocessFailures(FailuresAccessor failuresAccessor)
         {
-            DuctAlignRequest req = Request;
-            UIDocument uidoc = null;
-            try
+            bool hasError = false;
+            foreach (FailureMessageAccessor m in failuresAccessor.GetFailureMessages())
             {
-                uidoc = app.ActiveUIDocument;
-                if (uidoc != null && !uidoc.Document.Equals(Session.Document)) uidoc = null;
-            }
-            catch { uidoc = null; }
-
-            bool closing = false;
-            try
-            {
-                switch (req)
+                if (m.GetSeverity() == FailureSeverity.Warning)
                 {
-                    case DuctAlignRequest.Cleanup:
-                        closing = true;
-                        DuctEngine.ClearVisuals(Session, uidoc);
-                        break;
-
-                    case DuctAlignRequest.Retry:
-                        closing = RunEvaluation(uidoc);
-                        break;
-
-                    case DuctAlignRequest.DisconnectAndAlign:
-                        if (Session.Conflict != null)
-                        {
-                            if (Session.Conflict.Kind == DuctConflictKind.ProfileMismatch)
-                            {
-                                Window.ShowConflict(Session);
-                                Window.AppendNote("A profile shape incompatibility cannot be solved by disconnecting. " +
-                                                  "Pick an element with the same profile shape.");
-                                break;
-                            }
-                            if (Session.Conflict.Kind == DuctConflictKind.Frontier)
-                            {
-                                Session.Policies[Session.Conflict.ConflictElementId] = DuctFrontierPolicy.Disconnect;
-                            }
-                            else if (DuctEngine.DisconnectConflictElement(Session) == 0)
-                            {
-                                Session.DisconnectAll = true;
-                            }
-                        }
-                        closing = RunEvaluation(uidoc);
-                        break;
-
-                    case DuctAlignRequest.MoveWithFamily:
-                        if (Session.Conflict != null && Session.Conflict.Kind != DuctConflictKind.Frontier)
-                        {
-                            Window.ShowConflict(Session);
-                            Window.AppendNote("'Move with Element' only applies when the chain touches a connected boundary element.");
-                            break;
-                        }
-                        if (Session.Conflict != null && Session.Conflict.Kind == DuctConflictKind.Frontier)
-                        {
-                            if (Session.Conflict.RiskCount > 0)
-                            {
-                                var td = new TaskDialog("Move with Element");
-                                td.MainInstruction = "Domino effect detected";
-                                td.MainContent =
-                                    "Moving the element would compromise " + Session.Conflict.RiskCount +
-                                    " branch(es) connected to other fixed elements:\n" +
-                                    Session.Conflict.RiskText +
-                                    "\n\nThose branches will be DISCONNECTED before moving. Continue?";
-                                td.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
-                                if (td.Show() != TaskDialogResult.Yes) break;
-                            }
-                            Session.Policies[Session.Conflict.ConflictElementId] = DuctFrontierPolicy.MoveWith;
-                        }
-                        closing = RunEvaluation(uidoc);
-                        break;
+                    failuresAccessor.DeleteWarning(m);
                 }
-
-                if (closing && req != DuctAlignRequest.Cleanup)
-                    AfterResolved(uidoc);
-            }
-            catch (Exception ex)
-            {
-                if (req == DuctAlignRequest.Cleanup) closing = true;
-                else Window.SetStatus("Error", ex.Message);
-            }
-            finally
-            {
-                if (closing) Window.ForceClose();
-                else Window.SetBusy(false);
-            }
-        }
-
-        private bool RunEvaluation(UIDocument uidoc)
-        {
-            DuctEngine.ClearVisuals(Session, uidoc);
-            bool done = DuctEngine.ProcessPending(Session, uidoc);
-            if (done) return true;
-            Window.ShowConflict(Session);
-            return false;
-        }
-
-        private void AfterResolved(UIDocument uidoc)
-        {
-            if (uidoc != null && Session.PivotConnectorId >= 0 && Session.TargetIds.Count > 0)
-            {
-                try
+                else
                 {
-                    DuctAlignSuite.DuctPalette.ShowFor(uidoc, Session.PivotId, Session.PivotConnectorId, Session.TargetIds[0]);
+                    // Never auto-resolve: Revit's default fixes can disconnect fittings from the run.
+                    // The attempt is rolled back and the next movement strategy is tried instead.
+                    hasError = true;
+                    ErrorText = m.GetDescriptionText();
+                    try
+                    {
+                        foreach (ElementId id in m.GetFailingElementIds())
+                            if (!FailingIds.Contains(id)) FailingIds.Add(id);
+                    }
+                    catch { }
                 }
-                catch { }
             }
-
-            if (!string.IsNullOrEmpty(Session.Note))
-            {
-                string note = Session.Note;
-                Session.Note = null;
-                TaskDialog.Show(DuctCfg.Caption, note);
-            }
+            return hasError ? FailureProcessingResult.ProceedWithRollBack : FailureProcessingResult.Continue;
         }
-
-        public string GetName() { return "DuctAligner.ExternalHandler"; }
     }
 
     // ------------------------------------------------------------------------------
-    //  Conflict window (dark slate, code-only WPF)
+    //  Floating palette: switch axis (single segment only), placed next to the moved segment
     // ------------------------------------------------------------------------------
-    internal sealed class DuctAlignWindow : Window
+    internal enum PaletteAction { Toggle, Accept }
+
+    internal static class AxisTogglePalette
     {
-        private readonly TextBlock _title = new TextBlock();
-        private readonly TextBlock _detail = new TextBlock();
-        private readonly Button _retry = new Button();
-        private readonly Button _disc = new Button();
-        private readonly Button _move = new Button();
+        private static AxisToggleWindow _window;
+        private static ExternalEvent _extEvent;
+        private static AxisToggleHandler _handler;
+        private static AlignSession _session;
+        private static PaletteKeyHook _hook;
+
+        public static PaletteAction Pending = PaletteAction.Toggle;
+
+        private static void DisposeHook()
+        {
+            PaletteKeyHook h = _hook;
+            _hook = null;
+            if (h != null)
+            {
+                try { h.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>Closes the palette (if any), removes the keyboard hook and restores the temporary graphics.</summary>
+        public static void CloseAndRestore(UIDocument uidoc)
+        {
+            DisposeHook();
+
+            AxisToggleWindow w = _window;
+            _window = null;
+            if (w != null)
+            {
+                try { w.Close(); } catch { }
+            }
+
+            AlignSession s = _session;
+            _session = null;
+            if (s != null && uidoc != null)
+            {
+                try { AlignEngine.ClearVisuals(s, uidoc); } catch { }
+            }
+        }
+
+        private static void Raise(PaletteAction action)
+        {
+            Pending = action;
+            if (_extEvent != null) _extEvent.Raise();
+        }
+
+        private static Line LineOf(Element e)
+        {
+            LocationCurve lc = e != null ? e.Location as LocationCurve : null;
+            return lc != null ? lc.Curve as Line : null;
+        }
+
+        private static bool Same(XYZ a, XYZ b)
+        {
+            return a != null && b != null && a.DistanceTo(b) < Cfg.AlignTolFt;
+        }
+
+        private static void Notice(string text)
+        {
+            TaskDialog.Show(Cfg.AppTitle, text);
+        }
+
+        /// <summary>Shows the palette only if there is ONE segment, it moved, and no boundary family moved.</summary>
+        public static void ShowIfApplicable(UIDocument uidoc, AlignSession s)
+        {
+            CloseAndRestore(uidoc);
+            if (uidoc == null || s == null) return;
+            if (s.TargetIds.Count != 1 || s.FamilyMoved) return;
+            if (s.OrigP0 == null || s.OrigP1 == null) return;
+
+            Line now = LineOf(s.Document.GetElement(s.TargetIds[0]));
+            if (now == null) return;
+            s.AlignedP0 = now.GetEndPoint(0);
+            s.AlignedP1 = now.GetEndPoint(1);
+
+            // If nothing moved there is nothing to switch
+            if (Same(s.OrigP0, s.AlignedP0) && Same(s.OrigP1, s.AlignedP1)) return;
+
+            _session = s;
+            if (_handler == null)
+            {
+                _handler = new AxisToggleHandler();
+                _extEvent = ExternalEvent.Create(_handler);
+            }
+
+            // Focus: Halftone on everything except the moved chain / pivot while the user decides
+            AlignEngine.ApplyFocusHalftone(s, uidoc);
+
+            AxisToggleWindow w = new AxisToggleWindow();
+            w.SetAxis(s.UsedAxis);
+            w.RequestToggle = () =>
+            {
+                w.SetBusy(true);
+                Raise(PaletteAction.Toggle);
+            };
+            w.RequestClose = () => Raise(PaletteAction.Accept);
+            // Closed by other means (Alt+F4...): still restore the graphics
+            w.Closed += (sender, args) =>
+            {
+                if (_window == w)
+                {
+                    _window = null;
+                    DisposeHook();
+                    Raise(PaletteAction.Accept);
+                }
+            };
+            _window = w;
+
+            try { new WindowInteropHelper(w).Owner = NativeWin.Hwnd(); }
+            catch { }
+
+            PositionWindow(uidoc, s, w);
+            w.Show();
+
+            // Enter / Space = accept current result (never toggles the axis)
+            _hook = new PaletteKeyHook(() => Raise(PaletteAction.Accept));
+        }
+
+        /// <summary>
+        /// Projects the midpoint of the moved segment to screen coordinates through UIView.GetZoomCorners()
+        /// and places the palette slightly offset, clamped to the visible area of the Revit view.
+        /// </summary>
+        private static void PositionWindow(UIDocument uidoc, AlignSession s, AxisToggleWindow w)
+        {
+            double scale = NativeWin.Scale();
+            double vl = 0, vt = 0, vr = 0, vb = 0;
+            bool haveRect = false;
+            double px = 0, py = 0;
+            bool havePt = false;
+
+            try
+            {
+                Document doc = s.Document;
+                View view = doc.ActiveView;
+                UIView uv = null;
+                foreach (UIView u in uidoc.GetOpenUIViews())
+                {
+                    if (u.ViewId.Equals(view.Id)) { uv = u; break; }
+                }
+
+                if (uv != null)
+                {
+                    var rect = uv.GetWindowRectangle();
+                    var tl = new NativeWin.POINT { X = rect.Left, Y = rect.Top };
+                    var br = new NativeWin.POINT { X = rect.Right, Y = rect.Bottom };
+                    if (!Cfg.ViewRectIsScreenSpace)
+                    {
+                        NativeWin.ClientToScreen(NativeWin.Hwnd(), ref tl);
+                        NativeWin.ClientToScreen(NativeWin.Hwnd(), ref br);
+                    }
+                    vl = tl.X; vt = tl.Y; vr = br.X; vb = br.Y;
+                    haveRect = vr > vl && vb > vt;
+
+                    XYZ mid = AlignEngine.MidPoint(doc.GetElement(s.TargetIds[0]));
+                    IList<XYZ> corners = uv.GetZoomCorners();
+                    if (haveRect && mid != null && corners != null && corners.Count >= 2)
+                    {
+                        XYZ right = view.RightDirection;
+                        XYZ up = view.UpDirection;
+                        XYZ diag = corners[1].Subtract(corners[0]);
+                        double wModel = diag.DotProduct(right);
+                        double hModel = diag.DotProduct(up);
+                        if (Math.Abs(wModel) > 1e-9 && Math.Abs(hModel) > 1e-9)
+                        {
+                            XYZ rel = mid.Subtract(corners[0]);
+                            double fx = rel.DotProduct(right) / wModel;
+                            double fy = rel.DotProduct(up) / hModel;
+                            px = vl + fx * (vr - vl);
+                            py = vt + (1.0 - fy) * (vb - vt);
+                            havePt = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (!haveRect)
+            {
+                NativeWin.RECT mr;
+                if (NativeWin.GetWindowRect(NativeWin.Hwnd(), out mr))
+                {
+                    vl = mr.Left; vt = mr.Top; vr = mr.Right; vb = mr.Bottom;
+                    haveRect = vr > vl && vb > vt;
+                }
+            }
+            if (!haveRect) return;   // keeps the default position only if no screen data is available at all
+
+            if (!havePt)
+            {
+                px = (vl + vr) / 2.0;
+                py = (vt + vb) / 2.0;
+            }
+
+            // Pixels -> device-independent units
+            double minX = vl / scale, maxX = vr / scale;
+            double minY = vt / scale, maxY = vb / scale;
+            double cx = px / scale, cy = py / scale;
+
+            double width = 150, height = 90;
+            FrameworkElement fe = w.Content as FrameworkElement;
+            if (fe != null)
+            {
+                fe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                width = fe.DesiredSize.Width;
+                height = fe.DesiredSize.Height;
+            }
+
+            const double offset = 28;
+            double left = cx + offset;
+            double top = cy + offset;
+            if (left + width > maxX) left = cx - offset - width;    // flip to the other side instead of covering the element
+            if (top + height > maxY) top = cy - offset - height;
+
+            left = Math.Max(minX, Math.Min(left, maxX - width));
+            top = Math.Max(minY, Math.Min(top, maxY - height));
+
+            w.WindowStartupLocation = WindowStartupLocation.Manual;
+            w.Left = left;
+            w.Top = top;
+        }
+
+        private static string SetCurve(Document doc, Element e, XYZ p0, XYZ p1)
+        {
+            var pre = new RollbackOnErrorPreprocessor();
+            using (var t = new Transaction(doc, "Align segment (switch axis)"))
+            {
+                t.Start();
+                try
+                {
+                    FailureHandlingOptions fho = t.GetFailureHandlingOptions();
+                    fho.SetFailuresPreprocessor(pre);
+                    fho.SetClearAfterRollback(true);
+                    t.SetFailureHandlingOptions(fho);
+
+                    ((LocationCurve)e.Location).Curve = Line.CreateBound(p0, p1);
+
+                    if (t.Commit() == TransactionStatus.Committed) return null;
+                    return string.IsNullOrEmpty(pre.ErrorText) ? "Revit rejected the change." : pre.ErrorText;
+                }
+                catch (Exception ex)
+                {
+                    if (t.GetStatus() == TransactionStatus.Started) t.RollBack();
+                    return ex.Message;
+                }
+            }
+        }
+
+        /// <summary>Enter / Space / close: accepts the current position, restores graphics and closes the palette.</summary>
+        public static void DoAccept(UIApplication app)
+        {
+            UIDocument uidoc = null;
+            try { uidoc = app.ActiveUIDocument; } catch { }
+            CloseAndRestore(uidoc);
+        }
+
+        /// <summary>Undoes the alignment (back to the original position) and aligns with the other axis.</summary>
+        public static void DoToggle(UIApplication app)
+        {
+            AlignSession s = _session;
+            AxisToggleWindow win = _window;
+            PaletteKeyHook hook = _hook;
+            if (hook != null) hook.Suspended = true;   // keys must reach any dialog shown below
+
+            try
+            {
+                UIDocument uidoc = app.ActiveUIDocument;
+                if (s == null || uidoc == null || !uidoc.Document.Equals(s.Document))
+                {
+                    Notice("The active document changed. The palette is no longer valid.");
+                    CloseAndRestore(uidoc);
+                    return;
+                }
+
+                Document doc = s.Document;
+                Element curve = doc.GetElement(s.TargetIds[0]);
+                Line now = LineOf(curve);
+                if (now == null)
+                {
+                    Notice("The segment no longer exists or has changed. The palette is no longer valid.");
+                    CloseAndRestore(uidoc);
+                    return;
+                }
+
+                // If the user undid (Ctrl+Z) or moved the segment, the saved positions are no longer valid
+                if (!Same(now.GetEndPoint(0), s.AlignedP0) || !Same(now.GetEndPoint(1), s.AlignedP1))
+                {
+                    Notice("The segment changed since the alignment. The palette is no longer valid.");
+                    CloseAndRestore(uidoc);
+                    return;
+                }
+
+                AlignAxis previous = s.UsedAxis;
+                AlignAxis target = previous == AlignAxis.EqualizeY ? AlignAxis.EqualizeX : AlignAxis.EqualizeY;
+                XYZ dirNew = target == AlignAxis.EqualizeY ? XYZ.BasisY : XYZ.BasisX;
+                XYZ origDir = s.OrigP1.Subtract(s.OrigP0);
+                if (origDir.GetLength() > 1e-9) origDir = origDir.Normalize();
+                if (Math.Abs(origDir.DotProduct(dirNew)) > 0.999)
+                {
+                    Notice("The segment is parallel to the " + (target == AlignAxis.EqualizeY ? "Y" : "X") +
+                           " axis: it cannot be aligned on that axis.");
+                    return;
+                }
+
+                // Temporary focus graphics are removed while the model is being modified
+                AlignEngine.ClearVisuals(s, uidoc);
+
+                // 1) Back to the original position
+                string err = SetCurve(doc, curve, s.OrigP0, s.OrigP1);
+                if (err != null)
+                {
+                    Notice("The previous alignment could not be undone: " + err);
+                    AlignEngine.ApplyFocusHalftone(s, uidoc);
+                    return;
+                }
+
+                // 2) Align on the other axis with the same engine
+                s.Axis = target;
+                s.NextIndex = 0;
+                s.Conflict = null;
+                s.MovedIds.Clear();
+                bool done = AlignEngine.ProcessPending(s, uidoc);
+
+                if (done)
+                {
+                    Line after = LineOf(doc.GetElement(s.TargetIds[0]));
+                    if (after != null)
+                    {
+                        s.AlignedP0 = after.GetEndPoint(0);
+                        s.AlignedP1 = after.GetEndPoint(1);
+                    }
+                    if (win != null) win.SetAxis(s.UsedAxis);
+                }
+                else
+                {
+                    string why = s.Conflict != null ? s.Conflict.Message : "";
+                    AlignEngine.ClearVisuals(s, uidoc);
+
+                    // Restore the previous alignment
+                    s.Axis = previous;
+                    s.UsedAxis = previous;
+                    s.NextIndex = 0;
+                    s.Conflict = null;
+                    SetCurve(doc, curve, s.AlignedP0, s.AlignedP1);
+                    s.MovedIds.Clear();
+                    s.MovedIds.Add(curve.Id);
+
+                    Notice("The segment could not be aligned on the other axis. The previous alignment was kept." +
+                           (string.IsNullOrEmpty(why) ? "" : "\n\n" + why));
+                }
+
+                // Focus graphics back on, and the palette follows the moved segment
+                AlignEngine.ApplyFocusHalftone(s, uidoc);
+                if (win != null) PositionWindow(uidoc, s, win);
+            }
+            catch (Exception ex)
+            {
+                Notice("Error while switching axis: " + ex.Message);
+            }
+            finally
+            {
+                if (win != null) win.SetBusy(false);
+                if (hook != null) hook.Suspended = false;
+            }
+        }
+    }
+
+    internal sealed class AxisToggleHandler : IExternalEventHandler
+    {
+        public void Execute(UIApplication app)
+        {
+            if (AxisTogglePalette.Pending == PaletteAction.Accept) AxisTogglePalette.DoAccept(app);
+            else AxisTogglePalette.DoToggle(app);
+        }
+        public string GetName() { return "DuctAligner.AxisToggleHandler"; }
+    }
+
+    internal sealed class AxisToggleWindow : Window
+    {
+        private readonly TextBlock _info = new TextBlock();
+        private readonly Button _btn = new Button();
         private readonly Button _close = new Button();
-        private bool _forceClose;
-        private bool _cleanupRequested;
-        private bool _busy;
 
-        public Action<DuctAlignRequest> RequestAction;
+        public Action RequestToggle;
+        public Action RequestClose;
 
-        private const string DarkButtonStyleXaml =
+        private const string ButtonStyleXaml =
             "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
             "      xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'>" +
-            "  <Setter Property='Background' Value='#4A5668'/>" +
-            "  <Setter Property='Foreground' Value='#F2F5F9'/>" +
-            "  <Setter Property='BorderBrush' Value='#5F6C80'/>" +
-            "  <Setter Property='BorderThickness' Value='1'/>" +
-            "  <Setter Property='Padding' Value='8,5,8,5'/>" +
+            "  <Setter Property='Background' Value='Transparent'/>" +
+            "  <Setter Property='BorderThickness' Value='0'/>" +
             "  <Setter Property='Cursor' Value='Hand'/>" +
             "  <Setter Property='Template'>" +
             "    <Setter.Value>" +
             "      <ControlTemplate TargetType='Button'>" +
-            "        <Border x:Name='bd' Background='{TemplateBinding Background}' " +
-            "                BorderBrush='{TemplateBinding BorderBrush}' " +
-            "                BorderThickness='{TemplateBinding BorderThickness}' " +
-            "                CornerRadius='3' Padding='{TemplateBinding Padding}'>" +
+            "        <Border x:Name='bd' Background='{TemplateBinding Background}' CornerRadius='3'>" +
             "          <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>" +
             "        </Border>" +
             "        <ControlTemplate.Triggers>" +
             "          <Trigger Property='IsMouseOver' Value='True'>" +
-            "            <Setter TargetName='bd' Property='Background' Value='#5B6B81'/>" +
+            "            <Setter TargetName='bd' Property='Background' Value='#4C5A6B'/>" +
             "          </Trigger>" +
             "          <Trigger Property='IsPressed' Value='True'>" +
-            "            <Setter TargetName='bd' Property='Background' Value='#2F3846'/>" +
+            "            <Setter TargetName='bd' Property='Background' Value='#2A323D'/>" +
+            "          </Trigger>" +
+            "          <Trigger Property='IsEnabled' Value='False'>" +
+            "            <Setter Property='Opacity' Value='0.4'/>" +
             "          </Trigger>" +
             "        </ControlTemplate.Triggers>" +
             "      </ControlTemplate>" +
@@ -1291,101 +2591,94 @@ namespace DuctAligner
             "  </Setter>" +
             "</Style>";
 
-        public DuctAlignWindow()
+        public AxisToggleWindow()
         {
-            Title = DuctCfg.Caption;
-            Width = 460;
-            MaxHeight = 760;
-            SizeToContent = SizeToContent.Height;
-            ResizeMode = ResizeMode.NoResize;
+            Title = "Alignment axis";
             WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.WidthAndHeight;
             ShowInTaskbar = false;
+            ShowActivated = false;          // do not steal focus from the Revit view
             Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(59, 68, 83));
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = 80;
-            Top = 120;
+            Left = 40;
+            Top = 140;
 
             System.Windows.Style st =
-                (System.Windows.Style)System.Windows.Markup.XamlReader.Parse(DarkButtonStyleXaml);
+                (System.Windows.Style)System.Windows.Markup.XamlReader.Parse(ButtonStyleXaml);
             Resources.Add(typeof(Button), st);
 
-            var light = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(242, 245, 249));
-            var soft = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(205, 213, 224));
-
-            var headerTitle = new TextBlock
+            // Single button: curved arrow. Only a mouse CLICK triggers it: Enter / Space never do.
+            _btn.Width = 40;
+            _btn.Height = 40;
+            _btn.Margin = new Thickness(4);
+            _btn.IsDefault = false;
+            _btn.IsCancel = false;
+            _btn.Focusable = false;
+            _btn.IsTabStop = false;
+            _btn.Content = new System.Windows.Shapes.Path
             {
-                Text = DuctCfg.Caption,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = soft,
+                Data = System.Windows.Media.Geometry.Parse("M 4,24 C 4,9 20,3 26,16 M 26.8,9 L 26,16 L 19.7,12.9"),
+                Stroke = System.Windows.Media.Brushes.White,
+                StrokeThickness = 2.4,
+                StrokeStartLineCap = System.Windows.Media.PenLineCap.Round,
+                StrokeEndLineCap = System.Windows.Media.PenLineCap.Round,
+                StrokeLineJoin = System.Windows.Media.PenLineJoin.Round,
+                Stretch = System.Windows.Media.Stretch.Uniform,
+                Width = 22,
+                Height = 22
+            };
+            _btn.Click += (s, e) => { if (RequestToggle != null) RequestToggle(); };
+
+            // Draggable header with the current axis and a small "x"
+            _info.FontSize = 11;
+            _info.FontWeight = FontWeights.SemiBold;
+            _info.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(140, 230, 170));
+            _info.VerticalAlignment = VerticalAlignment.Center;
+            _info.Margin = new Thickness(0, 0, 10, 0);
+
+            _close.Content = new TextBlock
+            {
+                Text = "×",
+                FontSize = 14,
+                Foreground = System.Windows.Media.Brushes.White,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            var headerClose = new Button
-            {
-                Content = "×",
-                Width = 24,
-                Height = 20,
-                Padding = new Thickness(0),
-                FontSize = 14,
-                ToolTip = "Close",
-                Background = System.Windows.Media.Brushes.Transparent,
-                BorderThickness = new Thickness(0)
-            };
-            headerClose.Click += (s, e) => Close();
+            _close.Width = 18;
+            _close.Height = 18;
+            _close.IsDefault = false;
+            _close.IsCancel = false;
+            _close.Focusable = false;
+            _close.IsTabStop = false;
+            _close.ToolTip = "Accept and close";
+            _close.Click += (s, e) => { if (RequestClose != null) RequestClose(); };
 
             var headerRow = new DockPanel { LastChildFill = true };
-            DockPanel.SetDock(headerClose, Dock.Right);
-            headerRow.Children.Add(headerClose);
-            headerRow.Children.Add(headerTitle);
+            DockPanel.SetDock(_close, Dock.Right);
+            headerRow.Children.Add(_close);
+            headerRow.Children.Add(_info);
 
             var header = new Border
             {
                 Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(48, 56, 69)),
-                Padding = new Thickness(10, 4, 6, 4),
+                Padding = new Thickness(8, 2, 4, 2),
                 Child = headerRow
             };
             header.MouseLeftButtonDown += (s, e) => { try { DragMove(); } catch { } };
 
-            _title.FontWeight = FontWeights.Bold;
-            _title.FontSize = 14;
-            _title.Foreground = light;
-            _title.TextWrapping = TextWrapping.Wrap;
-            _title.Margin = new Thickness(0, 0, 0, 8);
-
-            _detail.TextWrapping = TextWrapping.Wrap;
-            _detail.Foreground = soft;
-
-            var scroll = new ScrollViewer
+            var hint = new TextBlock
             {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                MaxHeight = 300,
-                Margin = new Thickness(0, 0, 0, 12),
-                Content = _detail
+                Text = "Enter / Space = accept",
+                FontSize = 10,
+                Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(170, 180, 195)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(6, 0, 6, 4)
             };
-
-            _retry.Content = "Recalculate / Re-evaluate";
-            _disc.Content = "Disconnect and Align";
-            _move.Content = "Move with Element";
-            _close.Content = "Cancel / Close";
-            foreach (Button b in new[] { _retry, _disc, _move, _close })
-                b.Margin = new Thickness(0, 0, 0, 6);
-
-            _retry.Click += (s, e) => Fire(DuctAlignRequest.Retry);
-            _disc.Click += (s, e) => Fire(DuctAlignRequest.DisconnectAndAlign);
-            _move.Click += (s, e) => Fire(DuctAlignRequest.MoveWithFamily);
-            _close.Click += (s, e) => Close();
-
-            var body = new StackPanel { Margin = new Thickness(12) };
-            body.Children.Add(_title);
-            body.Children.Add(scroll);
-            body.Children.Add(_retry);
-            body.Children.Add(_disc);
-            body.Children.Add(_move);
-            body.Children.Add(_close);
 
             var root = new StackPanel();
             root.Children.Add(header);
-            root.Children.Add(body);
+            root.Children.Add(_btn);
+            root.Children.Add(hint);
 
             Content = new Border
             {
@@ -1393,362 +2686,19 @@ namespace DuctAligner
                 BorderThickness = new Thickness(1),
                 Child = root
             };
-
-            Closing += OnClosing;
         }
 
-        private void Fire(DuctAlignRequest req)
+        /// <summary>Shows the axis that was equalized and which one the button will switch to.</summary>
+        public void SetAxis(AlignAxis used)
         {
-            if (_busy && req != DuctAlignRequest.Cleanup) return;
-            _busy = true;
-            if (RequestAction != null) RequestAction(req);
+            bool y = used == AlignAxis.EqualizeY;
+            _info.Text = y ? "Equalize Y" : "Equalize X";
+            _btn.ToolTip = y ? "Switch to X alignment" : "Switch to Y alignment";
         }
 
-        private void OnClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        public void SetBusy(bool busy)
         {
-            if (_forceClose) return;
-            e.Cancel = true;
-            if (_cleanupRequested) return;
-            _cleanupRequested = true;
-            Fire(DuctAlignRequest.Cleanup);
-        }
-
-        public void ForceClose()
-        {
-            _forceClose = true;
-            try { Close(); } catch { }
-        }
-
-        public void SetBusy(bool busy) { _busy = busy; }
-
-        public void SetStatus(string title, string detail)
-        {
-            _title.Text = title;
-            _detail.Text = detail;
-        }
-
-        public void AppendNote(string note)
-        {
-            _detail.Text = _detail.Text + "\n\n" + note;
-        }
-
-        public void ShowConflict(DuctSession s)
-        {
-            DuctConflictInfo c = s.Conflict;
-            if (c == null)
-            {
-                SetStatus("No conflicts", "There are no pending clashes.");
-                return;
-            }
-
-            Document doc = s.Document;
-            double f = 304.8;
-            string title = "Conflict on duct " + (s.NextIndex + 1) + " of " + s.TargetIds.Count;
-            string detail =
-                "Type: " + DuctEngine.KindText(c.Kind) + "\n" +
-                "Duct (orange): " + DuctUtil.Describe(doc, c.CurveId) + "\n" +
-                "Conflicting element (red): " + DuctUtil.Describe(doc, c.ConflictElementId) + "\n" +
-                "Point (mm): X=" + (c.Point.X * f).ToString("0") +
-                "  Y=" + (c.Point.Y * f).ToString("0") +
-                "  Z=" + (c.Point.Z * f).ToString("0") + "\n\n" +
-                c.Message;
-
-            if (c.Kind == DuctConflictKind.Frontier)
-            {
-                detail += c.RiskCount > 0
-                    ? "\n\nDomino effect: moving the element would compromise " + c.RiskCount +
-                      " branch(es) towards fixed elements:\n" + c.RiskText
-                    : "\n\nDomino effect: moving the element would only stretch free ducts.";
-            }
-            else if (c.Kind == DuctConflictKind.ProfileMismatch)
-            {
-                detail += "\n\nSelect an element with the same profile shape and run the command again.";
-            }
-            else
-            {
-                detail += "\n\nResolve the conflict in Revit and press Recalculate, or use 'Disconnect and Align' " +
-                          "to detach the conflicting element.";
-            }
-
-            SetStatus(title, detail);
-        }
-    }
-
-    // ------------------------------------------------------------------------------
-    //  Shared launcher: runs the engine and opens the conflict window if needed
-    // ------------------------------------------------------------------------------
-    internal static class DuctAlignRunner
-    {
-        internal static DuctAlignWindow ActiveWindow;
-
-        public static Result Run(UIDocument uidoc, DuctSession session, ref string message)
-        {
-            bool done;
-            try
-            {
-                done = DuctEngine.ProcessPending(session, uidoc);
-            }
-            catch (Exception ex)
-            {
-                message = ex.Message;
-                DuctEngine.ClearVisuals(session, uidoc);
-                return Result.Failed;
-            }
-
-            // Connector workflow: keep operating on the same connector / duct through the floating palette
-            if (session.PivotConnectorId >= 0 && session.TargetIds.Count > 0)
-            {
-                try
-                {
-                    DuctAlignSuite.DuctPalette.ShowFor(uidoc, session.PivotId, session.PivotConnectorId, session.TargetIds[0]);
-                }
-                catch { }
-            }
-
-            if (done)
-            {
-                if (!string.IsNullOrEmpty(session.Note))
-                    TaskDialog.Show(DuctCfg.Caption, session.Note);
-                return Result.Succeeded;
-            }
-
-            var handler = new DuctExternalHandler { Session = session };
-            ExternalEvent extEvent = ExternalEvent.Create(handler);
-
-            var win = new DuctAlignWindow();
-            handler.Window = win;
-            win.RequestAction = req =>
-            {
-                handler.Request = req;
-                win.SetBusy(true);
-                extEvent.Raise();
-            };
-            win.Closed += (s, e) => ActiveWindow = null;
-
-            try { new WindowInteropHelper(win).Owner = Process.GetCurrentProcess().MainWindowHandle; }
-            catch { }
-
-            ActiveWindow = win;
-            win.ShowConflict(session);
-            win.Show();
-
-            return Result.Succeeded;
-        }
-    }
-
-    // ------------------------------------------------------------------------------
-    //  (a) Align Duct to Duct   (AlignPipes pattern)
-    // ------------------------------------------------------------------------------
-    [Transaction(TransactionMode.Manual)]
-    public class DuctAlignDuctsCommand : IExternalCommand
-    {
-        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
-        {
-            UIDocument uidoc = commandData.Application.ActiveUIDocument;
-            Document doc = uidoc.Document;
-
-            if (DuctAlignRunner.ActiveWindow != null)
-            {
-                try { DuctAlignRunner.ActiveWindow.Activate(); return Result.Cancelled; }
-                catch { DuctAlignRunner.ActiveWindow = null; }
-            }
-
-            var session = new DuctSession { Document = doc, PivotConnectorId = -1 };
-
-            bool userCancelled = false;
-            using (var selTg = new TransactionGroup(doc, "DuctAligner temporary selection"))
-            {
-                selTg.Start();
-                try
-                {
-                    // ---- Pivot: 1 click (rigid duct) ----
-                    Reference pr = uidoc.Selection.PickObject(ObjectType.Element,
-                        new DuctSelectionFilter(ElementId.InvalidElementId),
-                        "Select the PIVOT (rigid duct)");
-                    session.PivotId = pr.ElementId;
-
-                    View activeView = doc.ActiveView;
-                    Color pivotColor = new Color(34, 184, 219);
-                    Color targetColor = new Color(0, 190, 90);
-
-                    using (var t = new Transaction(doc, "Halftone selection"))
-                    {
-                        t.Start();
-                        ICollection<ElementId> allIds = new FilteredElementCollector(doc, activeView.Id)
-                            .WhereElementIsNotElementType()
-                            .ToElementIds();
-                        foreach (ElementId id in allIds)
-                            if (!id.Equals(session.PivotId)) DuctUtil.TrySetHalftone(activeView, id, true);
-                        DuctUtil.TrySetTint(activeView, session.PivotId, pivotColor);
-                        t.Commit();
-                    }
-
-                    // ---- Targets (1..N): click again to remove; Enter / Space confirms; Esc cancels ----
-                    var filter = new DuctSelectionFilter(session.PivotId);
-                    using (var keyHook = new DuctKeyConfirmHook())
-                    {
-                        while (true)
-                        {
-                            try
-                            {
-                                Reference r = uidoc.Selection.PickObject(ObjectType.Element, filter,
-                                    "Click to add/remove ducts (" + session.TargetIds.Count +
-                                    " selected). Enter/Space = continue | Esc = cancel");
-
-                                bool added;
-                                if (session.TargetIds.Contains(r.ElementId))
-                                {
-                                    session.TargetIds.Remove(r.ElementId);
-                                    added = false;
-                                }
-                                else
-                                {
-                                    session.TargetIds.Add(r.ElementId);
-                                    added = true;
-                                }
-
-                                using (var t = new Transaction(doc, "Mark duct"))
-                                {
-                                    t.Start();
-                                    if (added) DuctUtil.TrySetTint(activeView, r.ElementId, targetColor);
-                                    else DuctUtil.TrySetHalftone(activeView, r.ElementId, true);
-                                    t.Commit();
-                                }
-                            }
-                            catch (Autodesk.Revit.Exceptions.OperationCanceledException)
-                            {
-                                if (keyHook.Confirmed) break;
-                                userCancelled = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch (Autodesk.Revit.Exceptions.OperationCanceledException)
-                {
-                    userCancelled = true;
-                }
-                finally
-                {
-                    if (selTg.GetStatus() == TransactionStatus.Started)
-                        selTg.RollBack();
-                }
-            }
-
-            if (userCancelled) return Result.Cancelled;
-
-            if (session.TargetIds.Count == 0)
-            {
-                TaskDialog.Show(DuctCfg.Caption, "No duct was selected for alignment.");
-                return Result.Cancelled;
-            }
-
-            if (!ChooseAxisAuto(doc, session)) return Result.Cancelled;
-
-            return DuctAlignRunner.Run(uidoc, session, ref message);
-        }
-
-        /// <summary>X dominates (under 45°) -> equalize Y. Y dominates -> equalize X.</summary>
-        private static bool ChooseAxisAuto(Document doc, DuctSession session)
-        {
-            XYZ c = DuctEngine.PivotCenter(doc, session);
-            if (c == null)
-            {
-                TaskDialog.Show(DuctCfg.Caption, "The pivot geometry could not be read.");
-                return false;
-            }
-
-            double sx = 0, sy = 0;
-            foreach (ElementId id in session.TargetIds)
-            {
-                XYZ m = DuctUtil.MidPoint(doc.GetElement(id));
-                if (m == null) continue;
-                sx += Math.Abs(m.X - c.X);
-                sy += Math.Abs(m.Y - c.Y);
-            }
-
-            session.Axis = sx >= sy ? DuctAxis.EqualizeY : DuctAxis.EqualizeX;
-            return true;
-        }
-    }
-
-    // ------------------------------------------------------------------------------
-    //  (b) Align Duct to Connector   (AlignToConnector pattern)
-    // ------------------------------------------------------------------------------
-    [Transaction(TransactionMode.Manual)]
-    public class DuctAlignToConnectorCommand : IExternalCommand
-    {
-        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
-        {
-            UIDocument uidoc = commandData.Application.ActiveUIDocument;
-            Document doc = uidoc.Document;
-
-            if (DuctAlignRunner.ActiveWindow != null)
-            {
-                try { DuctAlignRunner.ActiveWindow.Activate(); return Result.Cancelled; }
-                catch { DuctAlignRunner.ActiveWindow = null; }
-            }
-
-            FamilyInstance fam;
-            Connector conn;
-            if (!DuctPick.PickFamilyAndConnector(uidoc, doc, out fam, out conn))
-                return Result.Cancelled;
-
-            // From the ribbon a new family / connector is chosen: forget the previous duct
-            DuctAlignSuite.DuctPalette.ActiveCurveId = ElementId.InvalidElementId;
-
-            return ExecuteWithConnector(uidoc, fam, conn, ref message);
-        }
-
-        internal static Result ExecuteWithConnector(UIDocument uidoc, FamilyInstance fam, Connector conn, ref string message)
-        {
-            Document doc = uidoc.Document;
-            ElementId familyId = fam.Id;
-            int connectorId = conn.Id;
-            XYZ connectorOrigin = conn.Origin;
-
-            if (DuctAlignRunner.ActiveWindow != null)
-            {
-                try { DuctAlignRunner.ActiveWindow.Activate(); return Result.Cancelled; }
-                catch { DuctAlignRunner.ActiveWindow = null; }
-            }
-
-            var session = new DuctSession { Document = doc };
-            ElementId targetCurveId = ElementId.InvalidElementId;
-
-            // Reuse the remembered duct only if the palette is still locked to THIS connector
-            if (DuctAlignSuite.DuctPalette.Window != null
-                && DuctAlignSuite.DuctPalette.ActiveFamilyId.Equals(familyId)
-                && DuctAlignSuite.DuctPalette.ActiveConnectorId == connectorId
-                && !DuctAlignSuite.DuctPalette.ActiveCurveId.Equals(ElementId.InvalidElementId))
-            {
-                Element existing = doc.GetElement(DuctAlignSuite.DuctPalette.ActiveCurveId);
-                if (DuctUtil.IsRigidDuct(existing) && !existing.Id.Equals(familyId))
-                    targetCurveId = existing.Id;
-            }
-
-            try
-            {
-                if (targetCurveId.Equals(ElementId.InvalidElementId))
-                {
-                    Reference tr = uidoc.Selection.PickObject(ObjectType.Element,
-                        new DuctSelectionFilter(fam.Id),
-                        "Select the rigid duct to align with the connector");
-                    targetCurveId = tr.ElementId;
-                }
-                session.TargetIds.Add(targetCurveId);
-            }
-            catch (Autodesk.Revit.Exceptions.OperationCanceledException)
-            {
-                return Result.Cancelled;
-            }
-
-            session.PivotId = familyId;
-            session.PivotConnectorId = connectorId;
-            session.PivotPointOverride = connectorOrigin;
-            session.Axis = DuctAxis.Auto;
-
-            return DuctAlignRunner.Run(uidoc, session, ref message);
+            _btn.IsEnabled = !busy;
         }
     }
 }
