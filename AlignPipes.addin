@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+
+  <AddIn Type="Application">
+    <Name>MEP Alignment</Name>
+    <Assembly>AlignPipes\AlignPipes.dll</Assembly>
+    <FullClassName>UnifiedMepSuite.UnifiedMepApp</FullClassName>
+    <ClientId>5d7c0a93-e1b4-47a6-8f32-c4a9d2e6b715</ClientId>
+    <VendorId>ICED</VendorId>
+    <VendorDescription>Irving Cedeño</VendorDescription>
+  </AddIn>
+
+</RevitAddIns>

@@ -1,7 +1,8 @@
-﻿[Bb]in/
+[Bb]in/
 [Oo]bj/
 0.0 Distribution/
 Dist_ConduitMove/
+Backup/
 Output/
 *.user
 *.suo
